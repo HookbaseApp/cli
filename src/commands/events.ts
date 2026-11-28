@@ -6,6 +6,7 @@ import { requireAuth } from '../lib/requireAuth.js';
 import { formatOutput } from '../lib/output.js';
 import { buildStreamRequest, streamForever, printInboundFrame } from '../lib/sseStream.js';
 import { formatStatus as formatDeliveryStatus } from './deliveries.js';
+import { recoveryMethodText } from './source-connection.js';
 
 function formatDate(dateStr: string): string {
   const date = new Date(dateStr);
@@ -138,6 +139,10 @@ export async function eventsGetCommand(
   const sigValid = event.signature_valid ?? event.signatureValid;
   logger.log(`Signature: ${sigValid === true ? logger.green('valid') : sigValid === false ? logger.red('invalid') : logger.dimText('not verified')}`);
   logger.log(`Received:  ${formatDate(event.received_at || event.receivedAt || '')}`);
+  if (event.recovery) {
+    // The provider had failed to deliver it; connected-source recovery got it to the source.
+    logger.log(`Recovered: ${formatDate(event.recovery.recoveredAt)} by ${recoveryMethodText(event.recovery.method)}`);
+  }
 
   const headers = parseHeaders(event.headers);
   if (Object.keys(headers).length > 0) {

@@ -1,5 +1,6 @@
+import { Option } from 'commander';
 import type { Command } from 'commander';
-import { DELIVERY_STATUSES } from '../../lib/api.js';
+import { DELIVERY_STATUSES, CONNECTION_PROVIDERS, RECOVERY_ITEM_STATUSES } from '../../lib/api.js';
 import {
   sourcesListCommand,
   sourcesCreateCommand,
@@ -13,6 +14,14 @@ import {
   sourcesPendingVerificationCommand,
   sourcesAdoptVerificationCommand,
 } from '../sources.js';
+import {
+  connectionGetCommand,
+  connectionConnectCommand,
+  connectionUpdateCommand,
+  connectionDisconnectCommand,
+  connectionRunCommand,
+  connectionItemsCommand,
+} from '../source-connection.js';
 import {
   destinationsListCommand,
   destinationsCreateCommand,
@@ -206,7 +215,104 @@ export function registerSourcesCommands(parent: Command): Command {
     .option('--yaml', 'Output as YAML')
     .action(sourcesAdoptVerificationCommand);
 
+  registerSourceConnectionCommands(sources);
+
   return sources;
+}
+
+/**
+ * `sources connection ...`: Connected Sources (Stripe, GitHub, Paddle). The provider key is read
+ * from a masked prompt or --credential-stdin, never from a flag value; `--credential` exists only
+ * (hidden) so a key passed that way is refused without commander echoing it in an unknown-option error.
+ */
+function registerSourceConnectionCommands(sources: Command): Command {
+  const connection = sources
+    .command('connection')
+    .description('Connect a source to Stripe, GitHub or Paddle: Hookbase registers the webhook with an API key and recovers events the provider failed to deliver');
+
+  const hiddenCredentialFlag = () => new Option('--credential <key>', 'Refused: the key is never taken as a flag value').hideHelp();
+
+  /**
+   * Commander's "unknown option" error quotes the argument as typed, so a key pasted as
+   * `--credential-stdin=<key>` (or `-k<key>`) would be printed back. Keep only the flag name.
+   * unknownOption(flag) is internal to commander 12; if it changes, the test in
+   * source-connection.test.ts fails.
+   */
+  const withoutValuesInUnknownOptionErrors = (cmd: Command): Command => {
+    const target = cmd as unknown as { unknownOption?: (flag: string) => void };
+    const original = target.unknownOption;
+    if (typeof original === 'function') {
+      target.unknownOption = function (this: Command, flag: string) {
+        const shown = flag.startsWith('--') ? flag.replace(/=[\s\S]*$/, '=…') : flag.length > 2 ? `${flag.slice(0, 2)}…` : flag;
+        original.call(this, shown);
+      };
+    }
+    return cmd;
+  };
+
+  connection
+    .command('get <source>')
+    .alias('show')
+    .description('Show the source\'s connection and recovery state (accepts ID or slug)')
+    .option('--json', 'Output as JSON')
+    .option('--xml', 'Output as XML')
+    .option('--yaml', 'Output as YAML')
+    .action(connectionGetCommand);
+
+  withoutValuesInUnknownOptionErrors(connection
+    .command('connect <source>')
+    .description('Connect the source to its provider (admin/owner; 10 attempts an hour per organization). The key is asked for at a masked prompt, or read from stdin with --credential-stdin')
+    .option('-p, --provider <provider>', `Provider: ${CONNECTION_PROVIDERS.join('|')}`)
+    .option('--events <list>', 'Comma-separated provider event names to subscribe the webhook to, e.g. invoice.paid,customer.created (default: every event)')
+    .option('--github-repo <owner/repo>', 'GitHub: the repository to add the webhook to')
+    .option('--github-org <org>', 'GitHub: the organization to add the webhook to (all its repositories)')
+    .option('--credential-stdin', 'Read the provider API key from stdin (for scripts), e.g. --credential-stdin < key.txt')
+    .addOption(hiddenCredentialFlag())
+    .option('--json', 'Output as JSON')
+    .option('--xml', 'Output as XML')
+    .option('--yaml', 'Output as YAML')
+    .action(connectionConnectCommand));
+
+  withoutValuesInUnknownOptionErrors(connection
+    .command('update <source>')
+    .description('Replace the connection\'s API key and/or turn recovery on or off (accepts ID or slug)')
+    .option('--reconcile <on|off>', 'Turn recovery on (Pro and Business plans) or off')
+    .option('--replace-credential', 'Replace the API key: asked for at a masked prompt')
+    .option('--credential-stdin', 'Replace the API key with one read from stdin (for scripts)')
+    .addOption(hiddenCredentialFlag())
+    .option('--json', 'Output as JSON')
+    .option('--xml', 'Output as XML')
+    .option('--yaml', 'Output as YAML')
+    .action(connectionUpdateCommand));
+
+  connection
+    .command('disconnect <source>')
+    .description('Disconnect the source: delete the provider webhook and the stored key, and stop recovery (accepts ID or slug)')
+    .option('-y, --yes', 'Skip confirmation')
+    .option('--json', 'Output as JSON')
+    .option('--xml', 'Output as XML')
+    .option('--yaml', 'Output as YAML')
+    .action(connectionDisconnectCommand);
+
+  connection
+    .command('run <source>')
+    .description('Run recovery now instead of at the next scheduled run (Pro+)')
+    .option('--json', 'Output as JSON')
+    .option('--xml', 'Output as XML')
+    .option('--yaml', 'Output as YAML')
+    .action(connectionRunCommand);
+
+  connection
+    .command('items <source>')
+    .description('List the events recovery found missing and what became of each (newest first)')
+    .option('--status <status>', `Only items with this status (${RECOVERY_ITEM_STATUSES.join(', ')})`)
+    .option('-l, --limit <number>', 'Number of items, 1-100 (default 50)')
+    .option('--json', 'Output as JSON')
+    .option('--xml', 'Output as XML')
+    .option('--yaml', 'Output as YAML')
+    .action(connectionItemsCommand);
+
+  return connection;
 }
 
 export function registerDestinationsCommands(parent: Command): Command {
