@@ -11,6 +11,7 @@ import {
   hasSession,
 } from './config.js';
 import { redactSecret } from './redact.js';
+import type { ApiFixture } from './testing/fixtureFile.js';
 
 interface ApiResponse<T> {
   data?: T;
@@ -1469,6 +1470,40 @@ export async function testDestination(destId: string, payload?: unknown): Promis
 /** The current signing secret (member+, write scope). HTTP destinations only. */
 export async function revealDestinationSecret(destId: string): Promise<ApiResponse<DestinationSigningSecret>> {
   return request<DestinationSigningSecret>('GET', `/api/destinations/${destId}/reveal-secret`);
+}
+
+/** The body of POST /destinations/:destId/fixtures. */
+export interface FixturesPullRequest {
+  mode?: 'events' | 'catalog';
+  routeIds?: string[];
+  eventTypes?: string[];
+  eventIds?: string[];
+  perType?: number;
+  limit?: number;
+  includeFailed?: boolean;
+  keep?: string[];
+  scrub?: Array<{ path: string; kind?: string }>;
+  providerId?: string;
+}
+
+export interface FixturesPullResponse {
+  destination: { id: string; slug: string; name: string; method: string | null; path: string };
+  mode: 'events' | 'catalog';
+  scrubVersion: number;
+  fixtures: ApiFixture[];
+  skipped: Array<{ eventId: string | null; routeId: string; eventType: string | null; reason: string; detail?: string }>;
+  skippedOmitted?: number;
+  pending: Array<{ eventId: string; routeId: string; eventType: string | null }>;
+  scanned: number;
+  notFound: string[];
+}
+
+/**
+ * Scrubbed CI fixtures for a destination (id or slug): the requests it received (`events`, Pro and
+ * Business) or would receive for its providers' sample payloads (`catalog`). Changes nothing.
+ */
+export async function pullDestinationFixtures(destRef: string, body: FixturesPullRequest): Promise<ApiResponse<FixturesPullResponse>> {
+  return request<FixturesPullResponse>('POST', `/api/destinations/${encodeURIComponent(destRef)}/fixtures`, body as Record<string, unknown>);
 }
 
 /**
