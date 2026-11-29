@@ -8,6 +8,7 @@ import { askAdvanced, gatedPrompt, ensureFeature, loadFeatures } from '../lib/ad
 
 import { requireAuth } from '../lib/requireAuth.js';
 import { formatOutput } from '../lib/output.js';
+import { connectionSummaryText, formatConnectionStatus } from './source-connection.js';
 import {
   NO_PROVIDER,
   OTHER_PROVIDER,
@@ -227,13 +228,14 @@ export async function sourcesListCommand(options: { json?: boolean; xml?: boolea
   const apiUrl = config.getApiUrl();
 
   logger.table(
-    ['ID', 'Name', 'Slug', 'Provider', 'Secret', 'Status', 'Events', 'Routes'],
+    ['ID', 'Name', 'Slug', 'Provider', 'Secret', 'Connection', 'Status', 'Events', 'Routes'],
     sources.map(s => [
       s.id,
       s.name,
       s.slug,
       s.provider || 'none',
       secretState(s),
+      connectionSummaryText(s.connection),
       (s.isActive || s.is_active) ? logger.green('active') : logger.dimText('inactive'),
       String(s.eventCount ?? s.event_count ?? 0),
       String(s.routeCount ?? s.route_count ?? 0),
@@ -561,6 +563,10 @@ export async function sourcesGetCommand(
   logger.log(`Provider:    ${source.provider || 'none'}`);
   if (source.catalogProvider) logger.log(`Catalog:     ${source.catalogProvider}`);
   logger.log(`Secret:      ${secretDetail(source)}`);
+  if (source.connection) {
+    const c = source.connection;
+    logger.log(`Connection:  ${c.provider} ${formatConnectionStatus(c.status)} (${c.environment}), recovery ${c.reconcileEnabled ? 'on' : 'off'}`);
+  }
   logger.log(`Status:      ${(source.isActive || source.is_active) ? logger.green('active') : logger.red('inactive')}`);
   const detailMethods = source.allowedMethods ?? source.allowed_methods ?? [];
   logger.log(`Methods:     ${detailMethods.length > 0 ? detailMethods.join(', ') : 'Any'}`);
@@ -572,6 +578,9 @@ export async function sourcesGetCommand(
   logger.log('');
   logger.log(`Ingest URL:  ${apiUrl}/ingest/${org?.slug}/${source.slug}`);
   logger.log('');
+  if (source.connection) {
+    logger.dim(`Connection details: hookbase inbound sources connection get ${source.slug}`);
+  }
 }
 
 export async function sourcesUpdateCommand(

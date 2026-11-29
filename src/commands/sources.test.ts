@@ -4,6 +4,7 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 
 const api = {
   getSource: vi.fn(),
+  getSources: vi.fn(),
   createSource: vi.fn(),
   updateSource: vi.fn(),
   rotateSourceSecret: vi.fn(),
@@ -48,7 +49,7 @@ vi.mock('../lib/logger.js', () => {
     success: rec, error: rec, warn: rec, info: rec, log: rec, dim: rec,
     bold: id, green: id, red: id, yellow: id, blue: id, cyan: id, dimText: id,
     spinner: () => spinner,
-    table: () => {},
+    table: (headers: string[], rows: string[][]) => { out.push(headers.join(' | ')); for (const r of rows) out.push(r.join(' | ')); },
     box: (title: string, content: string) => { out.push(`[${title}]\n${content}`); },
   };
 });
@@ -133,6 +134,33 @@ describe('sources create (non-interactive)', () => {
     await sources.sourcesCreateCommand({ name: 'sf', provider: 'custom', catalogProvider: 'Sales Force' });
     expect(api.createSource).not.toHaveBeenCalled();
     expect(text()).toContain('Invalid --catalog-provider');
+  });
+
+  it('get shows the provider connection when there is one', async () => {
+    api.getSource.mockResolvedValue({ status: 200, data: { source: {
+      id: 's1', name: 'pay', slug: 'pay', provider: 'stripe', isActive: true,
+      connection: { provider: 'stripe', status: 'credential_invalid', environment: 'live', reconcileEnabled: true },
+    } } });
+    await sources.sourcesGetCommand('pay', {});
+    expect(text()).toContain('Connection:  stripe credential invalid (live), recovery on');
+    expect(text()).toContain('sources connection get pay');
+  });
+
+  it('get has no connection line for an unconnected source', async () => {
+    api.getSource.mockResolvedValue({ status: 200, data: { source: { id: 's1', name: 'x', slug: 'x', provider: 'github', isActive: true, connection: null } } });
+    await sources.sourcesGetCommand('x', {});
+    expect(text()).not.toContain('Connection:');
+  });
+
+  it('list has a Connection column (provider and status)', async () => {
+    api.getSources.mockResolvedValue({ status: 200, data: { sources: [
+      { id: 's1', name: 'pay', slug: 'pay', provider: 'stripe', isActive: true, connection: { provider: 'stripe', status: 'active', environment: 'live', reconcileEnabled: true } },
+      { id: 's2', name: 'gh', slug: 'gh', provider: 'github', isActive: true, connection: null },
+    ] } });
+    await sources.sourcesListCommand({});
+    expect(text()).toContain('ID | Name | Slug | Provider | Secret | Connection | Status | Events | Routes');
+    expect(text()).toContain('s1 | pay | pay | stripe | not set | stripe active | active');
+    expect(text()).toContain('s2 | gh | gh | github | not set | - | active');
   });
 
   it('get shows catalogProvider when set', async () => {

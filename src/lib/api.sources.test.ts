@@ -104,3 +104,128 @@ describe('provider catalog', () => {
     expect(call().url).toBe('https://api.example.test/api/catalog/providers/mollie-nextgen');
   });
 });
+
+// Connected Sources (api/src/routes/sources.ts: connectSourceSchema / updateConnectionSchema are .strict()).
+describe('source connection', () => {
+  const KEY = 'rk_test_FAKE-qz7Xv-Wq4mJ-9dLr-T2c8';
+  const connection = { id: 'c1', provider: 'stripe', status: 'active', credentialHint: 'rk_test_…WXYZ' };
+
+  it.each([
+    ['getSourceConnection', 'GET', '/api/sources/my-src/connection'],
+    ['disconnectSource', 'DELETE', '/api/sources/my-src/connection'],
+    ['runSourceRecovery', 'POST', '/api/sources/my-src/connection/reconcile'],
+    ['listSourceRecoveryItems', 'GET', '/api/sources/my-src/connection/items'],
+  ] as const)('%s -> %s %s', async (fn, method, path) => {
+    const api = await import('./api.js');
+    respond({});
+    await (api[fn] as (id: string) => Promise<unknown>)('my-src');
+    expect(call()).toMatchObject({ method, url: `https://api.example.test${path}`, body: undefined });
+  });
+
+  it('encodes the source id', async () => {
+    const api = await import('./api.js');
+    respond({ connection: null });
+    await api.getSourceConnection('a/../b');
+    expect(call().url).toBe('https://api.example.test/api/sources/a%2F..%2Fb/connection');
+  });
+
+  it('connectSource PUTs only the fields given', async () => {
+    const api = await import('./api.js');
+    respond({ connection, warnings: [] }, 201);
+    respond({ connection, warnings: ['w'] }, 201);
+    await api.connectSource('pay', { provider: 'stripe', credential: KEY });
+    const res = await api.connectSource('gh', { provider: 'github', credential: KEY, events: ['push'], githubRepository: 'o/r' });
+    expect(call(0)).toMatchObject({ method: 'PUT', url: 'https://api.example.test/api/sources/pay/connection' });
+    expect(call(0).body).toEqual({ provider: 'stripe', credential: KEY });
+    expect(call(1).body).toEqual({ provider: 'github', credential: KEY, events: ['push'], githubRepository: 'o/r' });
+    expect(res.data).toEqual({ connection, warnings: ['w'] });
+  });
+
+  it('updateSourceConnection PATCHes only the fields given', async () => {
+    const api = await import('./api.js');
+    respond({ connection });
+    respond({ connection });
+    await api.updateSourceConnection('pay', { reconcileEnabled: false });
+    await api.updateSourceConnection('pay', { credential: KEY, reconcileEnabled: true });
+    expect(call(0)).toMatchObject({ method: 'PATCH', url: 'https://api.example.test/api/sources/pay/connection', body: { reconcileEnabled: false } });
+    expect(call(0).body).not.toHaveProperty('credential');
+    expect(call(1).body).toEqual({ credential: KEY, reconcileEnabled: true });
+  });
+
+  it('listSourceRecoveryItems sends status and limit', async () => {
+    const api = await import('./api.js');
+    respond({ items: [] });
+    await api.listSourceRecoveryItems('pay', { status: 'gave_up', limit: 10 });
+    expect(call().url).toBe('https://api.example.test/api/sources/pay/connection/items?status=gave_up&limit=10');
+  });
+
+  it('keeps code, reason and retryAfter from the error body', async () => {
+    const api = await import('./api.js');
+    respond({ error: 'Recovery ran recently', code: 'RECONCILE_REFUSED', reason: 'too_soon' }, 409);
+    respond({ error: 'Too many connect attempts', code: 'RATE_LIMITED', retryAfter: 2220 }, 429);
+    const run = await api.runSourceRecovery('pay');
+    const connect = await api.connectSource('pay', { provider: 'stripe', credential: KEY });
+    expect(run).toMatchObject({ status: 409, code: 'RECONCILE_REFUSED', reason: 'too_soon', error: 'Recovery ran recently' });
+    expect(connect).toMatchObject({ status: 429, code: 'RATE_LIMITED', retryAfter: 2220 });
+  });
+
+  it('leaves reason and retryAfter off when the body has none', async () => {
+    const api = await import('./api.js');
+    respond({ error: 'Source not found' }, 404);
+    const res = await api.getSourceConnection('nope');
+    expect(res).not.toHaveProperty('reason');
+    expect(res).not.toHaveProperty('retryAfter');
+  });
+
+  describe('is sent once (the client never retries)', () => {
+    it.each([
+      ['503 CONNECT_OUTCOME_UNKNOWN', () => respond({ error: 'unknown', code: 'CONNECT_OUTCOME_UNKNOWN' }, 503)],
+      ['502 without a JSON body', () => fetchMock.mockResolvedValueOnce({ ok: false, status: 502, text: async () => '<html>Bad gateway</html>' })],
+      ['a network error', () => fetchMock.mockRejectedValueOnce(new Error('fetch failed'))],
+      ['429 RATE_LIMITED', () => respond({ error: 'slow down', code: 'RATE_LIMITED', retryAfter: 60 }, 429)],
+    ])('connect after %s', async (_label, fail) => {
+      const api = await import('./api.js');
+      fail();
+      respond({ connection, warnings: [] }, 201); // would be taken by a retry
+      const res = await api.connectSource('pay', { provider: 'stripe', credential: KEY });
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(res.error).toBeTruthy();
+    });
+
+    it('a key update after a 503', async () => {
+      const api = await import('./api.js');
+      respond({ error: 'unavailable' }, 503);
+      respond({ connection });
+      await api.updateSourceConnection('pay', { credential: KEY });
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    });
+
+    it('getSourceConnection after a 503 too', async () => {
+      const api = await import('./api.js');
+      respond({ error: 'unavailable' }, 503);
+      respond({ connection });
+      const res = await api.getSourceConnection('pay');
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(res.status).toBe(503);
+    });
+  });
+
+  describe('never puts the key in an error', () => {
+    it('scrubs a server error that echoes it (message and details)', async () => {
+      const api = await import('./api.js');
+      respond({ error: `bad key ${KEY}`, code: 'INVALID_CREDENTIAL', details: { fieldErrors: { credential: [`got ${KEY}`] } } }, 400);
+      const res = await api.connectSource('pay', { provider: 'stripe', credential: KEY });
+      expect(res.error).not.toContain(KEY);
+      expect(res.error).toContain('[redacted]');
+      expect(JSON.stringify(res)).not.toContain(KEY);
+      expect(res.code).toBe('INVALID_CREDENTIAL');
+    });
+
+    it('scrubs a network error message', async () => {
+      const api = await import('./api.js');
+      fetchMock.mockRejectedValueOnce(new Error(`socket hang up while sending ${KEY}`));
+      const res = await api.updateSourceConnection('pay', { credential: KEY });
+      expect(JSON.stringify(res)).not.toContain(KEY);
+    });
+  });
+});

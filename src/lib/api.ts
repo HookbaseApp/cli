@@ -10,13 +10,27 @@ import {
   isAuthenticated,
   hasSession,
 } from './config.js';
+import { redactSecret } from './redact.js';
 
 interface ApiResponse<T> {
   data?: T;
   error?: string;
   /** Machine-readable error code from the API body, when present (e.g. TRANSFORM_ENGINE_UNAVAILABLE). */
   code?: string;
+  /** The body's `reason`, when present (e.g. 409 RECONCILE_REFUSED: pending, running, too_soon). */
+  reason?: string;
+  /** The body's `retryAfter` in seconds, when present (429 RATE_LIMITED, PROVIDER_RATE_LIMITED). */
+  retryAfter?: number;
   status: number;
+}
+
+/** The error fields a failed request keeps from the response body, besides the message. */
+function errorBodyFields(data: Record<string, unknown>): Pick<ApiResponse<never>, 'code' | 'reason' | 'retryAfter'> {
+  return {
+    code: typeof data.code === 'string' ? data.code : undefined,
+    ...(typeof data.reason === 'string' ? { reason: data.reason } : {}),
+    ...(typeof data.retryAfter === 'number' ? { retryAfter: data.retryAfter } : {}),
+  };
 }
 
 // Resource routes are mounted twice server-side: org-implicit (/api/<resource>,
@@ -40,6 +54,12 @@ function toOrgScopedPath(path: string, orgId: string): string | null {
   return `/api/organizations/${orgId}/${prefix}${rest}`;
 }
 
+/**
+ * One HTTP call. It is never retried: a timeout, network error or 5xx comes back to the caller as
+ * is, so a non-idempotent call (connecting a source to its provider) can't run twice. The only
+ * re-send is sessionRequest()'s after a 401 and a successful token refresh, which the server
+ * answered before the route ran.
+ */
 async function request<T>(
   method: string,
   path: string,
@@ -106,7 +126,7 @@ async function request<T>(
       }
       return {
         error: errorMsg,
-        code: typeof data.code === 'string' ? data.code : undefined,
+        ...errorBodyFields(data),
         status: response.status,
       };
     }
@@ -443,7 +463,7 @@ export async function sessionRequest<T>(
       if (data.details) {
         errorMsg += ` - ${JSON.stringify(data.details)}`;
       }
-      return { error: errorMsg, code: typeof data.code === 'string' ? data.code : undefined, status: response.status };
+      return { error: errorMsg, ...errorBodyFields(data), status: response.status };
     }
 
     return { data: data as T, status: response.status };
@@ -644,6 +664,8 @@ export interface Source {
   ipDenylist?: string[];
   encryptFields?: string[];
   maskFields?: string[];
+  /** List and detail: the source's provider connection (Connected Sources), or null when it has none. */
+  connection?: SourceConnectionSummary | null;
   created_at?: string;
 }
 
@@ -863,6 +885,204 @@ export async function getSourcePendingVerification(sourceId: string): Promise<Ap
 /** Make the pending verification token this source's signing secret. */
 export async function adoptSourcePendingVerification(sourceId: string): Promise<ApiResponse<{ success: boolean }>> {
   return request<{ success: boolean }>('POST', `/api/sources/${sourceId}/pending-verification/adopt`);
+}
+
+// ----------------------------------------------------------------------------
+// Connected Sources: /api/sources/:sourceId/connection (api/src/routes/sources.ts). Hookbase
+// registers the provider's webhook with an API key and recovers events the provider failed to
+// deliver. The key is sent only by connectSource / updateSourceConnection and is never returned.
+// ----------------------------------------------------------------------------
+
+/** Providers a source can be connected to. */
+export const CONNECTION_PROVIDERS = ['stripe', 'github', 'paddle'] as const;
+export type ConnectionProvider = (typeof CONNECTION_PROVIDERS)[number];
+
+/** Connection statuses. Open-ended in the types, like the other status enums. */
+export const CONNECTION_STATUSES = ['pending', 'active', 'error', 'credential_invalid'] as const;
+export type ConnectionStatus = (typeof CONNECTION_STATUSES)[number];
+
+/** Recovery ledger item statuses (the `status` filter of GET /connection/items). */
+export const RECOVERY_ITEM_STATUSES = ['pending', 'recovered', 'gave_up'] as const;
+export type RecoveryItemStatus = (typeof RECOVERY_ITEM_STATUSES)[number];
+
+/** How recovery got an event to the source: self_ingest (Stripe), redelivery (GitHub), replay (Paddle). */
+export type RecoveryMethod = 'self_ingest' | 'redelivery' | 'replay';
+
+/** What GET /sources and GET /sources/:id show about a source's connection. */
+export interface SourceConnectionSummary {
+  provider: ConnectionProvider | (string & {});
+  status: ConnectionStatus | (string & {});
+  environment: string;
+  reconcileEnabled: boolean;
+}
+
+/** The result of one recovery run (`lastRun` on a connection). */
+export interface RecoveryRun {
+  startedAt: string;
+  finishedAt: string;
+  /** Events the provider listed as not delivered. */
+  found: number;
+  /** Events the source turned out to have received after all. */
+  alreadyReceived: number;
+  /** Events that reached the source. */
+  recovered: number;
+  /** Redeliveries (GitHub) and replays (Paddle) requested. */
+  requested: number;
+  gaveUp: number;
+  /** More to scan: the next run is due within 2 minutes instead of 15. */
+  behind: boolean;
+  /** caught_up, behind, rate_limited, credential_invalid, provider_error, needs_action, ... */
+  stoppedReason: string;
+  /** Stripe only: the scan skipped events from before this time (past the lookback window). */
+  droppedBefore?: string;
+}
+
+/** GET /sources/:id/connection. The key itself is never returned: only `credentialHint`. */
+export interface SourceConnection {
+  id: string;
+  provider: ConnectionProvider | (string & {});
+  /** live or test (Stripe), live (GitHub), live or sandbox (Paddle). */
+  environment: string;
+  status: ConnectionStatus | (string & {});
+  /** The key's prefix and last 4 characters, e.g. "rk_live_…a1b2". */
+  credentialHint: string;
+  credentialExpiresAt: string | null;
+  /** "Stripe (live mode)", the GitHub "owner/repo" or organization, "Paddle (sandbox)". */
+  accountLabel: string | null;
+  /** The provider's id for the webhook Hookbase created. */
+  remoteId: string | null;
+  /** ["*"] for every event. */
+  events: string[];
+  priorSourceSettings: Record<string, unknown> | null;
+  githubTarget: { kind: 'repo' | 'org' | (string & {}); owner?: string; repo?: string; org?: string } | null;
+  reconcileEnabled: boolean;
+  running: boolean;
+  nextRunAt: string | null;
+  lastRunAt: string | null;
+  lastRun: RecoveryRun | null;
+  lastError: string | null;
+  consecutiveFailures: number;
+  recoveredTotal: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+/** An event recovery found missing (the recovery ledger). */
+export interface RecoveryItem {
+  providerEventId: string;
+  method: RecoveryMethod | (string & {});
+  status: RecoveryItemStatus | (string & {});
+  attempts: number;
+  /** The provider's id for the delivery (GitHub) or notification (Paddle) retried. null for Stripe. */
+  providerRef: string | null;
+  /** The Hookbase event it arrived as, when known. */
+  eventId: string | null;
+  firstSeenAt: string;
+  lastAttemptAt: string | null;
+  recoveredAt: string | null;
+}
+
+/** `event.recovery` on GET /events/:id: how recovery got the event to its source. */
+export interface EventRecovery {
+  method: RecoveryMethod | (string & {});
+  recoveredAt: string;
+}
+
+export interface ConnectSourceInput {
+  provider: ConnectionProvider;
+  /** The provider API key. Sent once, never logged; scrubbed from any error message. */
+  credential: string;
+  /** Provider event names; omit (or ["*"]) for every event. */
+  events?: string[];
+  /** GitHub only, exactly one of these two: "owner/repo", or an organization name. */
+  githubRepository?: string;
+  githubOrganization?: string;
+}
+
+/** 201 from PUT /connection. `warnings` lists anything to fix at the provider or on the source. */
+export interface ConnectSourceResult {
+  connection: SourceConnection;
+  warnings: string[];
+}
+
+/** 200 from DELETE /connection. A provider failure doesn't fail the disconnect. */
+export interface DisconnectSourceResult {
+  success: boolean;
+  /** The provider's webhook is gone (or was already). */
+  remoteRemoved: boolean;
+  /** It couldn't be removed now; Hookbase keeps trying in the background. */
+  retrying: boolean;
+  /** What happened to the webhook when it wasn't removed. null when it was. */
+  message: string | null;
+}
+
+/** A response whose error text can't contain `credential`, whatever the server sent (or a network
+ * error said). `code`, `reason` and `retryAfter` are server enums and numbers, kept as they are. */
+function withoutCredential<T>(result: ApiResponse<T>, credential: string | undefined): ApiResponse<T> {
+  if (!credential || result.error === undefined) return result;
+  return { ...result, error: redactSecret(result.error, credential) };
+}
+
+function connectionPath(sourceId: string, rest = ''): string {
+  return `/api/sources/${encodeURIComponent(sourceId)}/connection${rest}`;
+}
+
+/** The source's connection, or `connection: null` when it isn't connected. */
+export async function getSourceConnection(sourceId: string): Promise<ApiResponse<{ connection: SourceConnection | null }>> {
+  return request<{ connection: SourceConnection | null }>('GET', connectionPath(sourceId));
+}
+
+/**
+ * Connect the source to its provider (admin/owner; API keys need the write scope). Sent once: the
+ * client never retries, so a timeout or 5xx can't register a second webhook or spend another of
+ * the 10 connect attempts an hour. On 503 CONNECT_OUTCOME_UNKNOWN, read the connection to see
+ * whether it went through.
+ */
+export async function connectSource(sourceId: string, data: ConnectSourceInput): Promise<ApiResponse<ConnectSourceResult>> {
+  const body: Record<string, unknown> = { provider: data.provider, credential: data.credential };
+  if (data.events !== undefined) body.events = data.events;
+  if (data.githubRepository !== undefined) body.githubRepository = data.githubRepository;
+  if (data.githubOrganization !== undefined) body.githubOrganization = data.githubOrganization;
+  return withoutCredential(await request<ConnectSourceResult>('PUT', connectionPath(sourceId), body), data.credential);
+}
+
+/**
+ * Replace the connection's key, turn recovery on or off, or both. A key update shares connect's
+ * rate limit and, like connect, is sent once.
+ */
+export async function updateSourceConnection(
+  sourceId: string,
+  data: { credential?: string; reconcileEnabled?: boolean }
+): Promise<ApiResponse<{ connection: SourceConnection }>> {
+  const body: Record<string, unknown> = {};
+  if (data.credential !== undefined) body.credential = data.credential;
+  if (data.reconcileEnabled !== undefined) body.reconcileEnabled = data.reconcileEnabled;
+  return withoutCredential(
+    await request<{ connection: SourceConnection }>('PATCH', connectionPath(sourceId), body),
+    data.credential
+  );
+}
+
+/** Delete the provider webhook and the stored key, and stop recovery. The source keeps its settings. */
+export async function disconnectSource(sourceId: string): Promise<ApiResponse<DisconnectSourceResult>> {
+  return request<DisconnectSourceResult>('DELETE', connectionPath(sourceId));
+}
+
+/** Queue a recovery run now (Pro+). 409 RECONCILE_REFUSED carries `reason`. */
+export async function runSourceRecovery(sourceId: string): Promise<ApiResponse<{ queued: boolean }>> {
+  return request<{ queued: boolean }>('POST', connectionPath(sourceId, '/reconcile'));
+}
+
+/** The recovery ledger, newest first. `limit` is 1-100 (server default 50). */
+export async function listSourceRecoveryItems(
+  sourceId: string,
+  options?: { status?: string; limit?: number }
+): Promise<ApiResponse<{ items: RecoveryItem[] }>> {
+  const params = new URLSearchParams();
+  if (options?.status) params.set('status', options.status);
+  if (options?.limit !== undefined) params.set('limit', String(options.limit));
+  const query = params.toString();
+  return request<{ items: RecoveryItem[] }>('GET', connectionPath(sourceId, `/items${query ? `?${query}` : ''}`));
 }
 
 export async function triggerSource(sourceId: string, data: {
@@ -1598,6 +1818,8 @@ export interface Event {
   payload_key?: string;
   received_at?: string;
   receivedAt?: string;
+  /** Detail only: set when connected-source recovery got the event to its source; otherwise null. */
+  recovery?: EventRecovery | null;
 }
 
 // GET /api/events/:eventId returns payload/deliveries/transient as siblings of

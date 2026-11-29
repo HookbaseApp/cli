@@ -46,6 +46,7 @@ hookbase dashboard
 - **Interactive Dashboard** - Visual TUI with keyboard navigation
 - **Live Event Streaming** - Watch webhook events and deliveries in real-time (SSE)
 - **Delivery Management** - View, debug, and replay failed deliveries
+- **Connected Sources** - Connect a source to Stripe, GitHub or Paddle: Hookbase registers the webhook and recovers events the provider failed to deliver
 - **Outbound Webhooks** - Manage applications, endpoints, messages, and the Dead Letter Queue
 - **Cron Jobs** - Schedule and monitor recurring webhook triggers
 - **Org & Team Management** - Members, invites, 2FA, and audit logs (via browser-authenticated session)
@@ -116,6 +117,40 @@ hookbase inbound routes create                # Create a route
 hookbase inbound routes update <id> --no-hold-on-circuit-open   # dead-letter instead of holding
 hookbase inbound routes circuit-status <id>   # Circuit breaker status (Pro+)
 ```
+
+### Inbound: Connected Sources (Stripe, GitHub, Paddle)
+```bash
+# Connect: Hookbase registers the provider's webhook with your API key and takes over the
+# source's signing secret. The key is asked for at a masked prompt (input hidden).
+hookbase inbound sources connection connect pay --provider stripe
+hookbase inbound sources connection connect gh --provider github --github-repo acme/api --events push,pull_request
+hookbase inbound sources connection connect gh-org --provider github --github-org acme
+
+# Scripts: pipe the key in on stdin instead
+hookbase inbound sources connection connect pay --provider stripe --credential-stdin < stripe-key.txt
+
+hookbase inbound sources connection get pay          # Status, key hint, last recovery run (--json for scripts)
+hookbase inbound sources connection update pay --reconcile off            # Turn recovery off (on: Pro and Business)
+hookbase inbound sources connection update pay --replace-credential       # Replace the key (masked prompt)
+hookbase inbound sources connection update pay --credential-stdin < new-key.txt
+hookbase inbound sources connection run pay          # Recover missed events now (Pro+)
+hookbase inbound sources connection items pay --status gave_up --limit 20  # The recovery ledger
+hookbase inbound sources connection disconnect pay   # Remove the webhook and the stored key (-y to skip the prompt)
+```
+- **The key is never a flag value**, so it stays out of shell history and `ps`. Without a terminal,
+  `connect` and a key update fail unless you pass `--credential-stdin`. Output only ever shows the
+  key's hint (e.g. `rk_live_…a1b2`); errors never include the key.
+- Keys: Stripe: a restricted key (`rk_live_`/`rk_test_`) with *Webhook Endpoints: Write* and *Events: Read*.
+  GitHub: a fine-grained token (`github_pat_`) with *Webhooks: Read and write*, limited to the repository
+  or organization. Paddle: an API key (`pdl_live_apikey_`/`pdl_sdbx_apikey_`) with
+  `notification_setting.write` and `notification.write`.
+- Connect and key updates share a limit of **10 attempts an hour** per organization; a refused attempt
+  counts too, so the CLI checks its flags (and that the source isn't already connected) before asking
+  for the key. A 429 shows how long to wait.
+- `connect` is sent once and never retried. If it fails without a clear answer (a network error, or
+  "outcome unknown"), check with `connection get` before trying again.
+- `sources list` has a Connection column and `sources get` a Connection line; `events get` shows when
+  recovery delivered an event (`Recovered:`).
 
 ### Inbound: Transforms, Schemas, Filters, Notification Channels
 ```bash
