@@ -13,6 +13,12 @@ function isPromptCancelled(error: unknown): boolean {
     (error instanceof Error && error.name === 'ExitPromptError');
 }
 
+/** Reports a failure and makes the process exit non-zero, so a CI step running `trigger` fails. */
+function fail(message: string): void {
+  logger.error(message);
+  process.exitCode = 1;
+}
+
 /**
  * Why a test send to a source with a provider went out unsigned, in terms of what the user can do
  * about it. The API reports `signingError` when it tried and couldn't (asymmetric and bespoke
@@ -65,13 +71,13 @@ export async function triggerCommand(options: TriggerOptions): Promise<void> {
     // source resolution/prompting so it works non-interactively (e.g. in CI).
     if (options.print) {
       if (!options.provider || !options.event) {
-        logger.error('--print requires --provider and --event');
+        fail('--print requires --provider and --event');
         return;
       }
       const printEvents = await api.getProviderEvents(options.provider);
       const printPayload = printEvents.data?.samplePayloads?.[options.event];
       if (!printPayload) {
-        logger.error(`No sample for ${options.provider} → ${options.event}`);
+        fail(`No sample for ${options.provider} → ${options.event}`);
         return;
       }
       console.log(JSON.stringify(printPayload, null, 2));
@@ -84,9 +90,13 @@ export async function triggerCommand(options: TriggerOptions): Promise<void> {
     let sourceProvider: string | null = null;
 
     const sourcesResult = await api.getSources();
+    if (sourcesResult.error) {
+      fail(`Failed to load sources: ${sourcesResult.error}`);
+      return;
+    }
     const sources = (sourcesResult.data as any)?.sources || [];
-    if (sourcesResult.error || sources.length === 0) {
-      logger.error('No sources found. Create one first.');
+    if (sources.length === 0) {
+      fail('No sources found. Create one first.');
       return;
     }
 
@@ -102,8 +112,11 @@ export async function triggerCommand(options: TriggerOptions): Promise<void> {
       sourceId = selected as string;
     }
 
-    const sourceRecord = sources.find((s: any) => s.id === sourceId);
+    // --source takes an id or a slug. A source not in the list is still sent as given: the API
+    // looks it up by id or slug and answers 404 if the org has none.
+    const sourceRecord = sources.find((s: any) => s.id === sourceId || s.slug === sourceId);
     if (sourceRecord) {
+      sourceId = sourceRecord.id;
       sourceName = sourceRecord.name;
       sourceProvider = sourceRecord.provider && sourceRecord.provider !== 'none' ? sourceRecord.provider : null;
     }
@@ -116,13 +129,13 @@ export async function triggerCommand(options: TriggerOptions): Promise<void> {
 
     if (options.file) {
       if (!fs.existsSync(options.file)) {
-        logger.error(`File not found: ${options.file}`);
+        fail(`File not found: ${options.file}`);
         return;
       }
       try {
         customPayload = JSON.parse(fs.readFileSync(options.file, 'utf-8'));
       } catch {
-        logger.error('Invalid JSON in file');
+        fail('Invalid JSON in file');
         return;
       }
       logger.dim(`Loaded payload from ${options.file}`);
@@ -130,7 +143,7 @@ export async function triggerCommand(options: TriggerOptions): Promise<void> {
       try {
         customPayload = JSON.parse(options.payload);
       } catch {
-        logger.error('Invalid JSON payload. Use --payload \'{"key": "value"}\'');
+        fail('Invalid JSON payload. Use --payload \'{"key": "value"}\'');
         return;
       }
     } else if (!providerId && !eventType) {
@@ -180,14 +193,14 @@ export async function triggerCommand(options: TriggerOptions): Promise<void> {
     } else if (providerId && !eventType) {
       const eventsResult = await api.getProviderEvents(providerId);
       if (eventsResult.error || !eventsResult.data) {
-        logger.error(`Unknown provider: ${providerId}`);
+        fail(`Unknown provider: ${providerId}`);
         return;
       }
       const haveSamples = eventsResult.data.eventTypes.filter(
         (e) => eventsResult.data!.samplePayloads[e.type]
       );
       if (haveSamples.length === 0) {
-        logger.error(`Provider "${providerId}" has no sample payloads`);
+        fail(`Provider "${providerId}" has no sample payloads`);
         return;
       }
       eventType = await select({
@@ -209,11 +222,15 @@ export async function triggerCommand(options: TriggerOptions): Promise<void> {
     });
 
     if (result.error) {
-      logger.error(`Failed: ${result.error}`);
+      fail(`Failed: ${result.error}`);
       return;
     }
 
     const data = result.data!;
+
+    if (!data.success) {
+      process.exitCode = 1;
+    }
 
     if (options.json || options.xml || options.yaml) {
       console.log(formatOutput(data, options.xml, options.yaml));
@@ -247,6 +264,6 @@ export async function triggerCommand(options: TriggerOptions): Promise<void> {
     if (isPromptCancelled(error)) {
       return;
     }
-    logger.error(error instanceof Error ? error.message : 'Trigger failed');
+    fail(error instanceof Error ? error.message : 'Trigger failed');
   }
 }
