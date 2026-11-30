@@ -49,6 +49,7 @@ hookbase dashboard
 - **Connected Sources** - Connect a source to Stripe, GitHub or Paddle: Hookbase registers the webhook and recovers events the provider failed to deliver
 - **Outbound Webhooks** - Manage applications, endpoints, messages, and the Dead Letter Queue
 - **Cron Jobs** - Schedule and monitor recurring webhook triggers
+- **Webhook Tests in CI** - Pull scrubbed copies of the webhooks a destination received, replay them signed against your app, and fail the build when its handler breaks
 - **Org & Team Management** - Members, invites, 2FA, and audit logs (via browser-authenticated session)
 - **Platform Status** - Check Hookbase's own uptime from the terminal
 - **CI/CD Ready** - JSON/XML/YAML output and environment variable support
@@ -232,6 +233,44 @@ hookbase init                # Scaffold a webhook handler project (express, fast
 hookbase config              # Show configuration
 ```
 
+### Webhook Tests in CI
+```bash
+hookbase test init -d <destination>        # Write hookbase.tests.yaml and print a test signing secret
+hookbase fixtures pull                     # Write scrubbed fixtures to .hookbase/fixtures (review, then commit)
+hookbase fixtures pull --mode catalog --provider stripe   # Provider sample payloads instead (every plan)
+hookbase fixtures pull --update refresh    # Re-render the fixtures on disk after a transform change
+hookbase test run --junit webhook-tests.xml   # Send them to your app and check its responses
+```
+
+`fixtures pull` asks Hookbase for the requests a destination received (`--mode events`, Pro and
+Business) or would receive for its providers' sample payloads (`--mode catalog`, every plan). Hookbase
+scrubs them before they leave: your delivery redaction policies apply, then emails, phones, names,
+addresses, IPs, card numbers and secrets get realistic fakes that stay the same on every pull. Custom and
+auth header values never leave Hookbase; fixtures list those headers by name only. Each file prints a
+scrub report. Review the files before committing them, since free text can still hold personal data.
+
+`test run` needs no API key. It sends each fixture straight from the CI runner to `target` (your app on
+localhost or a preview URL), signed like a Hookbase delivery (Standard Webhooks `webhook-*` and
+`x-hookbase-*` headers) with a **test** secret your app accepts in that environment, never the
+destination's real one. Responses are checked against `expect` rules in the config: status (default
+`2xx`), latency, headers, JSON body paths, a JSONata `expr` or a JSON Schema. In GitHub Actions it also
+writes the job summary and an error annotation for each failed fixture.
+
+Exit codes: `0` passed, `1` a fixture failed or couldn't be sent, `2` bad config, fixtures or flags
+(including a missing signing secret), `3` a Hookbase API error (`fixtures pull`, `test run --fresh`).
+
+Treat `hookbase.tests.yaml` as code: it picks the URL the fixtures are sent to and the headers they carry, and its `expr` checks run inside the CLI. Don't run `test run` in a job that has secrets and checks out an untrusted pull request (for example `pull_request_target`). The config can't read `HOOKBASE_API_KEY`, the signing secret, `GITHUB_TOKEN` or the runner's `ACTIONS_*` variables.
+
+```yaml
+# Steps in a GitHub Actions job
+- run: npm start &          # your app, configured with the same test secret
+  env:
+    HOOKBASE_TEST_SIGNING_SECRET: ${{ secrets.HOOKBASE_TEST_SIGNING_SECRET }}
+- run: npx --yes @hookbase/cli@2 test run --wait-for http://localhost:3000/health --junit webhook-tests.xml
+  env:
+    HOOKBASE_TEST_SIGNING_SECRET: ${{ secrets.HOOKBASE_TEST_SIGNING_SECRET }}
+```
+
 ### Interactive Dashboard
 ```bash
 hookbase dashboard    # Launch TUI dashboard
@@ -247,6 +286,7 @@ HOOKBASE_API_URL    # Custom API URL
 HOOKBASE_ORG_ID     # Default organization ID (overrides the configured current org)
 HOOKBASE_ORG_SLUG   # Org slug to pair with HOOKBASE_ORG_ID
 HOOKBASE_DEBUG      # Set to 1/true for verbose debug output
+HOOKBASE_TEST_SIGNING_SECRET  # Test secret `hookbase test run` signs with (another name can be set in hookbase.tests.yaml)
 ```
 
 ## CI/CD Usage

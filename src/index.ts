@@ -20,6 +20,7 @@ import { initCommand } from './commands/init.js';
 import { registerInboundGroup, registerSourcesCommands, registerDestinationsCommands, registerRoutesCommands, registerTransformsCommands, registerSchemasCommands, registerFiltersCommands, registerNotificationChannelsCommands, registerEventsCommands, registerDeliveriesCommands } from './commands/groups/inbound.js';
 import { registerOutboundGroup, registerEndpointsCommands, registerSendCommand, registerDlqCommands } from './commands/groups/outbound.js';
 import { registerToolsGroup, registerCronCommands, registerTunnelsCommands, registerApiKeysCommands } from './commands/groups/tools.js';
+import { registerFixturesCommands, registerTestCommands } from './commands/groups/testing.js';
 import {
   outboundListCommand,
   outboundGetCommand,
@@ -469,6 +470,10 @@ program
   .option('--xml', 'Output as XML')
   .option('--yaml', 'Output as YAML')
   .action(triggerCommand);
+
+// Webhook tests in CI: also under `tools`.
+registerFixturesCommands(program);
+registerTestCommands(program);
 
 // ============================================================================
 // Self-Update
