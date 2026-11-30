@@ -11,7 +11,8 @@ const api = vi.hoisted(() => ({
   getProviderCatalog: vi.fn(),
 }));
 vi.mock('../lib/api.js', () => api);
-vi.mock('../lib/requireAuth.js', () => ({ requireAuth: () => {} }));
+const auth = vi.hoisted(() => ({ requireAuth: vi.fn() }));
+vi.mock('../lib/requireAuth.js', () => auth);
 vi.mock('../lib/providerCatalog.js', () => ({
   lookupProviderSecretInfo: vi.fn(async () => undefined),
   afterRegistrationNote: vi.fn(() => ''),
@@ -39,6 +40,7 @@ beforeEach(() => {
   api.getProviderEvents.mockReset();
   api.getProviderCatalog.mockReset();
   prompts.select.mockReset();
+  auth.requireAuth.mockReset();
   process.exitCode = undefined;
 });
 
@@ -124,5 +126,66 @@ describe('trigger exit code', () => {
     await triggerCommand({ payload });
     expect(api.triggerSource).not.toHaveBeenCalled();
     expect(process.exitCode).toBeUndefined();
+  });
+});
+
+describe('trigger --print', () => {
+  it('prints the sample without needing a login', async () => {
+    api.getProviderEvents.mockResolvedValueOnce({ data: { eventTypes: [{ type: 'invoice.paid' }], samplePayloads: { 'invoice.paid': { id: 'evt_x' } } } });
+    await triggerCommand({ print: true, provider: 'stripe', event: 'invoice.paid' });
+    expect(auth.requireAuth).not.toHaveBeenCalled();
+    expect(api.getSources).not.toHaveBeenCalled();
+    expect(logSpy).toHaveBeenCalledWith(JSON.stringify({ id: 'evt_x' }, null, 2));
+    expect(process.exitCode).toBeUndefined();
+  });
+
+  it('still needs a login to send', async () => {
+    await triggerCommand({ source: SOURCE.id, payload });
+    expect(auth.requireAuth).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('trigger --event without --provider', () => {
+  const catalog = (providers: Array<{ id: string; hookbaseProvider: string }>) => ({ data: { providers, categories: [], total: providers.length } });
+
+  it('uses the catalog provider set on the source', async () => {
+    api.getSources.mockResolvedValue({ data: { sources: [{ ...SOURCE, provider: 'stripe', catalogProvider: 'stripe-connect' }] } });
+    await triggerCommand({ source: 'orders', event: 'invoice.paid' });
+    expect(api.getProviderCatalog).not.toHaveBeenCalled();
+    expect(api.triggerSource).toHaveBeenCalledWith(SOURCE.id, expect.objectContaining({ providerId: 'stripe-connect', eventType: 'invoice.paid' }));
+    expect(process.exitCode).toBeUndefined();
+  });
+
+  it('falls back to the one catalog entry for the provider of the source', async () => {
+    api.getSources.mockResolvedValue({ data: { sources: [{ ...SOURCE, provider: 'github' }] } });
+    api.getProviderCatalog.mockResolvedValueOnce(catalog([{ id: 'github', hookbaseProvider: 'github' }, { id: 'stripe', hookbaseProvider: 'stripe' }]));
+    await triggerCommand({ source: 'orders', event: 'push' });
+    expect(api.triggerSource).toHaveBeenCalledWith(SOURCE.id, expect.objectContaining({ providerId: 'github', eventType: 'push' }));
+  });
+
+  it('fails without sending when the source has no provider', async () => {
+    await triggerCommand({ source: 'orders', event: 'invoice.paid' });
+    expect(api.triggerSource).not.toHaveBeenCalled();
+    expect(out.join('\n')).toContain('--event invoice.paid needs --provider');
+    expect(process.exitCode).toBe(1);
+  });
+
+  it('fails without sending when several catalog entries match', async () => {
+    api.getSources.mockResolvedValue({ data: { sources: [{ ...SOURCE, provider: 'mollie' }] } });
+    api.getProviderCatalog.mockResolvedValueOnce(catalog([{ id: 'mollie', hookbaseProvider: 'mollie' }, { id: 'mollie-nextgen', hookbaseProvider: 'mollie' }]));
+    await triggerCommand({ source: 'orders', event: 'payment.paid' });
+    expect(api.triggerSource).not.toHaveBeenCalled();
+    expect(process.exitCode).toBe(1);
+  });
+
+  it('keeps --provider when given', async () => {
+    await triggerCommand({ source: 'orders', provider: 'shopify', event: 'orders/create' });
+    expect(api.getProviderCatalog).not.toHaveBeenCalled();
+    expect(api.triggerSource).toHaveBeenCalledWith(SOURCE.id, expect.objectContaining({ providerId: 'shopify', eventType: 'orders/create' }));
+  });
+
+  it('sends no customHeaders field', async () => {
+    await triggerCommand({ source: SOURCE.id, payload });
+    expect(api.triggerSource.mock.calls[0][1]).not.toHaveProperty('customHeaders');
   });
 });

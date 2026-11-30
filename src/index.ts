@@ -460,7 +460,7 @@ program
   .description('Send a test webhook event to a source (signs payload by default)')
   .option('-s, --source <id>', 'Source ID or slug')
   .option('--provider <id>', 'Provider catalog ID for the sample payload (e.g. stripe, github, mollie-nextgen; see GET /api/catalog/providers)')
-  .option('-e, --event <type>', 'Event type (e.g., payment_intent.succeeded)')
+  .option('-e, --event <type>', "Event type (e.g., payment_intent.succeeded); its sample comes from --provider, or the source's catalog provider")
   .option('-p, --payload <json>', 'Custom JSON payload (overrides provider sample)')
   .option('-f, --file <path>', 'Load payload from a JSON file')
   .option('--no-sign', 'Skip signing the payload')

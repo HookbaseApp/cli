@@ -50,6 +50,19 @@ async function unsignedReason(
   return `Sent unsigned: this source has no signing secret. Set one with "hookbase inbound sources update ${ref} --signing-secret <secret>".`;
 }
 
+/**
+ * The catalog provider for a source's sample payloads: its catalog provider if set, else the one
+ * catalog entry for its provider. Undefined when there is none or more than one, or the catalog
+ * can't be loaded.
+ */
+async function sourceCatalogProvider(source: { catalogProvider?: string | null } | undefined, sourceProvider: string | null): Promise<string | undefined> {
+  if (typeof source?.catalogProvider === 'string' && source.catalogProvider) return source.catalogProvider;
+  if (!sourceProvider) return undefined;
+  const catalog = await api.getProviderCatalog();
+  const matches = catalog.data?.providers.filter((p) => p.hookbaseProvider === sourceProvider) ?? [];
+  return matches.length === 1 ? matches[0].id : undefined;
+}
+
 interface TriggerOptions {
   source?: string;
   provider?: string;
@@ -64,11 +77,9 @@ interface TriggerOptions {
 }
 
 export async function triggerCommand(options: TriggerOptions): Promise<void> {
-  requireAuth();
-
   try {
-    // --print only needs a provider + event sample. Short-circuit before any
-    // source resolution/prompting so it works non-interactively (e.g. in CI).
+    // --print only needs a provider + event sample from the public catalog. Short-circuit before
+    // auth and any source resolution/prompting, so it works non-interactively and logged out.
     if (options.print) {
       if (!options.provider || !options.event) {
         fail('--print requires --provider and --event');
@@ -83,6 +94,8 @@ export async function triggerCommand(options: TriggerOptions): Promise<void> {
       console.log(JSON.stringify(printPayload, null, 2));
       return;
     }
+
+    requireAuth();
 
     // 1. Resolve source
     let sourceId = options.source;
@@ -123,7 +136,6 @@ export async function triggerCommand(options: TriggerOptions): Promise<void> {
 
     // 2. Resolve payload — three paths
     let customPayload: unknown = undefined;
-    let customHeaders: Record<string, string> | undefined = undefined;
     let providerId: string | undefined = options.provider;
     let eventType: string | undefined = options.event;
 
@@ -190,6 +202,14 @@ export async function triggerCommand(options: TriggerOptions): Promise<void> {
           }
         }
       }
+    } else if (!providerId && eventType) {
+      // The API ignores an event type sent without a provider and falls back to its generic
+      // payload, so find the source's catalog provider the way the fixtures endpoint does.
+      providerId = await sourceCatalogProvider(sourceRecord, sourceProvider);
+      if (!providerId) {
+        fail(`--event ${eventType} needs --provider: ${sourceName ?? 'the source'} has no catalog provider`);
+        return;
+      }
     } else if (providerId && !eventType) {
       const eventsResult = await api.getProviderEvents(providerId);
       if (eventsResult.error || !eventsResult.data) {
@@ -217,7 +237,6 @@ export async function triggerCommand(options: TriggerOptions): Promise<void> {
       providerId,
       eventType,
       customPayload,
-      customHeaders,
       sign,
     });
 
