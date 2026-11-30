@@ -118,7 +118,8 @@ export function resolvePullOptions(flags: FixturesPullFlags, config: TestConfig,
   };
 }
 
-const SKIP_HELP: Record<string, string> = {
+/** Every skip reason the fixtures endpoint returns, in words. */
+export const SKIP_HELP: Record<string, string> = {
   transient: 'the source keeps payloads only briefly',
   payload_expired: 'the payload is past retention',
   undecryptable: 'the payload could not be decrypted',
@@ -128,6 +129,8 @@ const SKIP_HELP: Record<string, string> = {
   schema_failed: "the route's schema rejects it",
   no_catalog_provider: 'the source has no catalog provider; pass --provider',
   no_sample: 'the catalog has no sample for this event type',
+  route_inactive: 'the route is paused or no longer sends to this destination',
+  source_missing: "the event's source no longer exists",
 };
 
 export function printPullReport(r: DestinationPullReport, opts: { out: string; dryRun: boolean }): void {

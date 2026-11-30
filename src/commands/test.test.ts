@@ -17,7 +17,7 @@ import { summarize } from '../lib/testing/report/summary.js';
 import type { CaseResult } from '../lib/testing/runner.js';
 import { generateSigningSecret } from '../lib/testing/sign.js';
 import { configTemplate, testInitCommand, testRunCommand, workflowSnippet } from './test.js';
-import { fixturesPullCommand, parseScrubFlag } from './fixtures.js';
+import { SKIP_HELP, fixturesPullCommand, parseScrubFlag } from './fixtures.js';
 
 let server: http.Server;
 let base: string;
@@ -238,6 +238,15 @@ describe('fixtures pull flags', () => {
     expect(parseScrubFlag('$.note')).toEqual({ path: '$.note' });
     expect(parseScrubFlag('$["a=b"]')).toEqual({ path: '$["a=b"]' });
     expect(() => parseScrubFlag('$.x=bogus')).toThrow(/unknown kind/);
+  });
+
+  it('explains every skip reason the fixtures endpoint returns', () => {
+    // FixturesSkipReason in the API (services/fixtures/pull.ts), minus 'unavailable', which comes back as pending.
+    const apiReasons = [
+      'transient', 'payload_expired', 'undecryptable', 'too_large', 'transform_failed',
+      'filtered_out', 'schema_failed', 'no_catalog_provider', 'no_sample', 'route_inactive', 'source_missing',
+    ];
+    expect(Object.keys(SKIP_HELP).sort()).toEqual([...apiReasons].sort());
   });
 });
 
