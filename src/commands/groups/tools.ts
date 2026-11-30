@@ -39,6 +39,7 @@ import {
   apiKeysRevokeCommand,
   apiKeysRotateSecretCommand,
 } from '../api-keys.js';
+import { registerFixturesCommands, registerTestCommands } from './testing.js';
 
 export function registerCronCommands(parent: Command): Command {
   const cron = parent
@@ -390,11 +391,13 @@ export function registerApiKeysCommands(parent: Command): Command {
 export function registerToolsGroup(parent: Command): Command {
   const tools = parent
     .command('tools')
-    .description('Developer tools (cron, tunnels, api-keys)');
+    .description('Developer tools (cron, tunnels, api-keys, fixtures, test)');
 
   registerCronCommands(tools);
   registerTunnelsCommands(tools);
   registerApiKeysCommands(tools);
+  registerFixturesCommands(tools);
+  registerTestCommands(tools);
 
   return tools;
 }
