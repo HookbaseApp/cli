@@ -21,6 +21,7 @@ function secretFor(id: string): string {
   switch (id) {
     case 'standard-webhooks':
     case 'gitlab-signing-token':
+    case 'posthog':
       return `whsec_${b64}`;
     case 'supabase-auth-hooks':
       return `v1,whsec_${b64}`;

@@ -755,6 +755,41 @@ const PROVIDER_SCHEMES = [
     signingTemplate: '{body}',
   },
 
+  // Added 2026-12-01: PostHog's HTTP Webhook destination, one id per PostHog "Signature format".
+  // PostHog refuses a key under 24 bytes and sends nothing; the API enforces that when the secret is
+  // set, so the scaffold only has to verify.
+  {
+    id: 'posthog',
+    label: 'PostHog (Standard Webhooks)',
+    kind: 'hmac',
+    algorithm: 'sha256',
+    encoding: 'base64',
+    header: ['webhook-signature'],
+    headerFormat: {
+      type: 'versioned_list',
+      entrySeparator: ' ',
+      versionSeparator: ',',
+      version: 'v1',
+    },
+    signingTemplate: '{id}.{timestamp}.{body}',
+    timestampHeader: ['webhook-timestamp'],
+    idHeader: ['webhook-id'],
+    timestampTolerance: 300,
+    secretPrefix: 'whsec_',
+    secretEncoding: 'base64',
+  },
+  {
+    id: 'posthog-hmac',
+    label: 'PostHog (HMAC-SHA256 of the body)',
+    kind: 'hmac',
+    algorithm: 'sha256',
+    encoding: 'hex',
+    header: ['x-hub-signature-256'],
+    headerFormat: { type: 'plain' },
+    signaturePrefix: 'sha256=',
+    signingTemplate: '{body}',
+  },
+
   // The fallback, last.
   {
     id: 'custom',
