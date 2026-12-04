@@ -33,8 +33,9 @@ vi.mock('../lib/config.js', () => ({
   getCurrentOrg: () => ({ id: 'org1', slug: 'acme' }),
   getApiUrl: () => 'https://api.example.test',
 }));
+const askAdvanced = vi.hoisted(() => ({ fn: async (): Promise<boolean> => false }));
 vi.mock('../lib/advanced.js', () => ({
-  askAdvanced: async () => false,
+  askAdvanced: () => askAdvanced.fn(),
   gatedPrompt: async () => {},
   ensureFeature: () => true,
   loadFeatures: async () => {},
@@ -73,6 +74,7 @@ function catalog(...providers: Array<{ id: string; name: string; hookbaseProvide
 }
 
 beforeEach(() => {
+  askAdvanced.fn = async () => false;
   out.length = 0;
   for (const fn of [...Object.values(api), ...Object.values(prompts)]) fn.mockReset();
   api.getProviderCatalogEntry.mockResolvedValue({ error: 'not found', status: 404 });
@@ -350,6 +352,37 @@ describe('header auth (verificationMethod)', () => {
     expect(text()).toContain('Username: hookbase');
     expect(text()).toContain('Password: generated-password-123');
     expect(text()).toContain(`Authorization: Basic ${basicPair}`);
+    // No rejectInvalidSignatures on the reply: no "it's off" hint.
+    expect(text()).not.toContain('Reject invalid signatures');
+  });
+
+  it('the advanced wizard asks to reject requests without the credential, defaulting to yes', async () => {
+    askAdvanced.fn = async () => true;
+    prompts.confirm.mockResolvedValueOnce(true); // reject: yes
+    prompts.confirm.mockResolvedValue(false); // dedup: no
+    api.createSource.mockResolvedValue({ status: 200, data: { source: {
+      id: 's1', slug: 'zap', provider: null, verificationMethod: 'bearer', signingSecret: 'tok_generated_0123456789', rejectInvalidSignatures: true,
+    } } });
+    await sources.sourcesCreateCommand({ name: 'zap', verificationMethod: 'bearer' });
+    const first = prompts.confirm.mock.calls[0][0] as { message: string; default: boolean };
+    expect(first.message).toContain('without the right credential');
+    expect(first.default).toBe(true);
+    expect(api.createSource.mock.calls[0][3]).toMatchObject({ verificationMethod: 'bearer', rejectInvalidSignatures: true });
+    expect(text()).not.toContain('Reject invalid signatures');
+  });
+
+  it('a "no" in the wizard is sent, and the reply saying off brings the hint', async () => {
+    askAdvanced.fn = async () => true;
+    prompts.confirm.mockResolvedValue(false);
+    api.createSource.mockResolvedValue({ status: 200, data: { source: {
+      id: 's1', slug: 'zap', provider: 'github', verificationMethod: 'bearer', signingSecret: 'tok_generated_0123456789', rejectInvalidSignatures: false,
+    } } });
+    await sources.sourcesCreateCommand({ name: 'zap', provider: 'github', verificationMethod: 'bearer' });
+    expect(prompts.confirm).toHaveBeenCalledWith(expect.objectContaining({ message: 'Reject requests without the right credential?' }));
+    // Asked once: the signature question isn't asked on top of it.
+    expect(prompts.confirm.mock.calls.filter((c) => String((c[0] as { message: string }).message).includes('Reject'))).toHaveLength(1);
+    expect(api.createSource.mock.calls[0][3]).toMatchObject({ rejectInvalidSignatures: false });
+    expect(text()).toContain('"Reject invalid signatures" is off');
   });
 
   it('a typed credential is sent and not echoed; the header shape is', async () => {

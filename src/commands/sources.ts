@@ -256,8 +256,10 @@ function showHeaderAuthCredential(
   } else {
     logger.dim(`Configure ${opts.sender} to send ${headerTemplate(method, header)} with every webhook.`);
   }
+  // The API turns rejection on for header auth unless told otherwise, so this shows only when the
+  // reply says it is off (an explicit "no").
   if (opts.rejectInvalid === false) {
-    logger.dim('Requests without it are accepted but marked unverified until "Reject invalid signatures" is on (--reject-invalid-signatures on create, or the dashboard).');
+    logger.dim('"Reject invalid signatures" is off for this source: requests without the credential are still accepted, marked unverified. Turn it on in the dashboard to refuse them.');
   }
 }
 
@@ -361,6 +363,14 @@ async function runSourceAdvancedWizard(
   adv: NonNullable<Parameters<typeof api.createSource>[3]>,
   provider?: string,
 ): Promise<void> {
+  // Header auth: the API refuses requests without the credential by default, so the question
+  // defaults to yes (answering it sends the choice, which overrides that default).
+  if (isHeaderAuthMethod(adv.verificationMethod) && adv.rejectInvalidSignatures === undefined) {
+    adv.rejectInvalidSignatures = await confirm({
+      message: 'Reject requests without the right credential?',
+      default: true,
+    });
+  }
   // Signature verification (only meaningful when a provider is configured)
   if (provider && provider.length > 0 && adv.rejectInvalidSignatures === undefined) {
     adv.rejectInvalidSignatures = await confirm({
@@ -475,6 +485,8 @@ export async function sourcesCreateCommand(options: {
 
   // Advanced config assembled from flags and/or the interactive wizard.
   const adv: NonNullable<Parameters<typeof api.createSource>[3]> = {};
+  if (verification.method) adv.verificationMethod = verification.method;
+  if (verification.header) adv.verificationHeader = verification.header;
   if (options.description) adv.description = options.description;
   if (options.transient !== undefined) adv.transientMode = options.transient;
   if (options.methods !== undefined) adv.allowedMethods = parseMethods(options.methods);
@@ -600,8 +612,6 @@ export async function sourcesCreateCommand(options: {
   if (signingSecret !== undefined) adv.signingSecret = signingSecret;
   if (options.verifyToken !== undefined) adv.verifyToken = options.verifyToken;
   if (catalogProvider) adv.catalogProvider = catalogProvider;
-  if (verification.method) adv.verificationMethod = verification.method;
-  if (verification.header) adv.verificationHeader = verification.header;
   const result = await api.createSource(name!, slug!, provider, adv);
 
   if (result.error) {

@@ -103,12 +103,15 @@ hookbase inbound sources rotate-secret <slug> # Rotate a source's signing secret
 hookbase inbound sources create -n sf -p custom --catalog-provider salesforce
 
 # Header auth: check a static credential instead of a signature. Omit --signing-secret and
-# Hookbase generates one, printed once with the exact header the sender must send.
+# Hookbase generates one, printed once with the exact header the sender must send. A typed one
+# needs 16-1024 visible ASCII characters, no spaces, at least 8 different (for basic, the
+# password). Requests without it are refused by default. Not for Wise or AWS SNS sources.
 hookbase inbound sources create -n zap --verification-method bearer        # Authorization: Bearer <token>
 hookbase inbound sources create -n erp --verification-method basic         # HTTP Basic (username + password)
 hookbase inbound sources create -n acme --verification-method header --verification-header X-Webhook-Token
 hookbase inbound sources update acme --verification-method bearer         # bearer <-> header keeps the token
-hookbase inbound sources update zap --verification-method basic --signing-secret 'ci:<password, 16+ chars>'   # other switches need the new credential
+hookbase inbound sources update zap --verification-method basic --signing-secret 'ci:<password>'   # other switches need the new credential
+hookbase inbound sources update gh --verification-method signature --signing-secret <github-secret>   # back to the provider's signature
 
 hookbase inbound destinations list            # List destinations
 hookbase inbound destinations create          # Create a destination (prints its signing secret once)
