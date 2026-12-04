@@ -93,7 +93,8 @@ function SecretEntry({ provider, info, plan, onSubmit }: {
       <Text>{label} from {name}{info?.secretPlaceholder ? ` (${info.secretPlaceholder})` : ''}:</Text>
       {info?.secretInstruction && <Text dimColor>{info.secretInstruction}</Text>}
       {isKey && <Text dimColor>Paste the key on one line, or @path to a PEM file.</Text>}
-      {!required && <Text dimColor>Leave blank to let Hookbase generate one where the provider allows it.</Text>}
+      {plan.action === 'paste_or_generate' && <Text dimColor>Paste the one {name} issued, or leave blank and Hookbase generates one for you to enter in {name}.</Text>}
+      {plan.action === 'optional' && <Text dimColor>Leave blank to let Hookbase generate one where the provider allows it.</Text>}
       <Box>
         <Text>&gt; </Text>
         <TextInput value={value} onChange={(v) => { setValue(v); setError(null); }} onSubmit={submit} mask={isKey ? undefined : '*'} />
@@ -544,7 +545,7 @@ function EditSource({ sourceId, sources, onBack, onSaved }: {
     }
     const after = plan.action === 'skip' && provider
       ? plan.reason
-      : plan.action === 'generated' && provider
+      : (plan.action === 'generated' || plan.action === 'paste_or_generate') && provider
         ? 'The existing secret is kept. Use rotate-secret (CLI) to generate a new one for this provider.'
         : undefined;
     await saveProvider(provider, undefined, after);
@@ -886,7 +887,7 @@ function CreateSource({ onBack, onCreated }: {
     const plan = planSecret(value, info);
     setSecretInfo(info);
     setSecretPlan(plan);
-    if (plan.action === 'prompt' || plan.action === 'prompt_public_key' || plan.action === 'optional') {
+    if (plan.action === 'prompt' || plan.action === 'prompt_public_key' || plan.action === 'optional' || plan.action === 'paste_or_generate') {
       setStep('secret');
       return;
     }

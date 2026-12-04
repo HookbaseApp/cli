@@ -12,6 +12,7 @@ import {
 } from './config.js';
 import { redactSecret } from './redact.js';
 import type { ApiFixture } from './testing/fixtureFile.js';
+import type { VerificationMethod } from './headerAuth.js';
 
 interface ApiResponse<T> {
   data?: T;
@@ -633,6 +634,14 @@ export interface Source {
   slug: string;
   provider: string | null;
   description?: string;
+  /**
+   * How requests are checked (0154, lib/headerAuth.ts): the provider's 'signature', or a static
+   * credential (the signing secret) in a header. Always on reads from 0154 on; absent from older
+   * deployments, which read as 'signature'.
+   */
+  verificationMethod?: VerificationMethod;
+  /** The header a 'header' source reads its token from (stored lowercase); null otherwise. */
+  verificationHeader?: string | null;
   /** The secret itself is never on a read: these are its masked form (GET / and GET /:id). */
   hasSigningSecret?: boolean;
   signingSecretLast4?: string | null;
@@ -781,6 +790,10 @@ export async function createSource(
     allowedMethods?: string[];
     /** Provider-catalog entry id (e.g. salesforce). Create-only; the API 400s an unknown id. */
     catalogProvider?: string;
+    /** Header auth (0154). Omitted = 'signature'. A header method with no signingSecret gets a generated credential. */
+    verificationMethod?: VerificationMethod;
+    /** Required with verificationMethod 'header' only; the API 400s it with any other method. */
+    verificationHeader?: string;
   }
 ): Promise<ApiResponse<{ source: Source }>> {
 
@@ -804,6 +817,8 @@ export async function createSource(
     transientMode: options?.transientMode,
     allowedMethods: options?.allowedMethods,
     catalogProvider: options?.catalogProvider,
+    verificationMethod: options?.verificationMethod,
+    verificationHeader: options?.verificationHeader,
   };
 
   // Only include provider if it's a valid value (not empty)
@@ -830,6 +845,13 @@ export async function updateSource(
     rateLimitPerMinute?: number;
     transientMode?: boolean;
     allowedMethods?: string[];
+    /**
+     * Header auth (0154). Moving between 'signature' and a header method, or into or out of
+     * 'basic', needs signingSecret in the same update; bearer <-> header keeps the token.
+     */
+    verificationMethod?: VerificationMethod;
+    /** The header a 'header' source reads; the API 400s it with any other method. */
+    verificationHeader?: string | null;
   }
 ): Promise<ApiResponse<{ success: boolean }>> {
 
@@ -845,6 +867,8 @@ export async function updateSource(
     rateLimitPerMinute: data.rateLimitPerMinute,
     transientMode: data.transientMode,
     allowedMethods: data.allowedMethods,
+    verificationMethod: data.verificationMethod,
+    verificationHeader: data.verificationHeader,
   });
 }
 
@@ -1150,11 +1174,13 @@ export async function getOrgFeatures(): Promise<ApiResponse<OrgFeatures>> {
  * Which side produces a source's credential (api/src/data/provider-catalog.ts):
  * - provider   — the vendor issues it; the user pastes it into Hookbase.
  * - operator   — Hookbase generates it; the user pastes it into the vendor.
+ * - either     — the vendor issues one AND accepts one typed in (Tally, Heroku, ...): paste the
+ *                vendor's, or leave it blank and Hookbase generates one, as for operator.
  * - public_key — the vendor's public verification key, pasted.
  * - built_in   — Hookbase already has the key; nothing to enter.
  * - none       — the vendor doesn't sign.
  */
-export type SecretSource = 'provider' | 'operator' | 'public_key' | 'built_in' | 'none';
+export type SecretSource = 'provider' | 'operator' | 'either' | 'public_key' | 'built_in' | 'none';
 
 /** The secret summary on list items. Not on older API deployments — fall back to the detail. */
 export interface CatalogSignatureSummary {

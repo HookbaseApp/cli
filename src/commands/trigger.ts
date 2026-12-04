@@ -7,6 +7,7 @@ import * as logger from '../lib/logger.js';
 import { requireAuth } from '../lib/requireAuth.js';
 import { formatOutput } from '../lib/output.js';
 import { lookupProviderSecretInfo, afterRegistrationNote } from '../lib/providerCatalog.js';
+import { isHeaderAuthMethod, headerTemplate } from '../lib/headerAuth.js';
 
 function isPromptCancelled(error: unknown): boolean {
   return error instanceof ExitPromptError ||
@@ -25,13 +26,28 @@ function fail(message: string): void {
  * schemes are refused on purpose: Hookbase never holds the vendor's private key).
  */
 async function unsignedReason(
-  provider: string,
-  source: { slug?: string; hasSigningSecret?: boolean; awaitingSigningSecret?: boolean; verifiesWithoutSecret?: boolean } | undefined,
+  provider: string | null,
+  source: {
+    slug?: string;
+    hasSigningSecret?: boolean;
+    awaitingSigningSecret?: boolean;
+    verifiesWithoutSecret?: boolean;
+    verificationMethod?: string;
+    verificationHeader?: string | null;
+  } | undefined,
   signingError: string | null | undefined,
 ): Promise<string> {
+  const ref = source?.slug ?? '<source>';
+  // Header auth (0154): the test send carries the source's credential instead of a signature, so
+  // the provider's reasons don't apply.
+  if (isHeaderAuthMethod(source?.verificationMethod)) {
+    const shape = headerTemplate(source.verificationMethod, source.verificationHeader);
+    if (signingError) return `Sent without ${shape}: ${signingError}`;
+    return `Sent without ${shape}: this source has no credential. Generate one with "hookbase inbound sources rotate-secret ${ref}".`;
+  }
+  if (!provider) return 'Sent unsigned: this source has no provider, so nothing is verified.';
   const info = await lookupProviderSecretInfo(provider);
   const name = info?.providerName ?? provider;
-  const ref = source?.slug ?? '<source>';
   if (info?.secretSource === 'public_key' || info?.secretSource === 'built_in' || source?.verifiesWithoutSecret) {
     return `Sent unsigned: ${name} signs with its private key, which Hookbase doesn't have. Send a real event from ${name} to test verification.`;
   }
@@ -46,6 +62,12 @@ async function unsignedReason(
   }
   if (info?.secretSource === 'none') {
     return `Sent unsigned: ${name} doesn't sign its webhooks.`;
+  }
+  if (info?.secretSource === 'either') {
+    // Like operator, Hookbase can generate one; unlike operator, the vendor may have issued one.
+    return `Sent unsigned: this source has no signing secret. Paste the one ${name} issued with ` +
+      `"hookbase inbound sources update ${ref} --signing-secret <secret>", or generate one with ` +
+      `"hookbase inbound sources rotate-secret ${ref}" and enter it in ${name}.`;
   }
   return `Sent unsigned: this source has no signing secret. Set one with "hookbase inbound sources update ${ref} --signing-secret <secret>".`;
 }
@@ -264,7 +286,7 @@ export async function triggerCommand(options: TriggerOptions): Promise<void> {
 
     if (data.signed && data.signatureHeader) {
       logger.dim(`Signed with ${data.signatureHeader} header`);
-    } else if (sign && sourceProvider) {
+    } else if (sign && (sourceProvider || isHeaderAuthMethod(sourceRecord?.verificationMethod))) {
       logger.warn(await unsignedReason(sourceProvider, sourceRecord, data.signingError));
     }
 

@@ -33,8 +33,9 @@ vi.mock('../lib/config.js', () => ({
   getCurrentOrg: () => ({ id: 'org1', slug: 'acme' }),
   getApiUrl: () => 'https://api.example.test',
 }));
+const askAdvanced = vi.hoisted(() => ({ fn: async (): Promise<boolean> => false }));
 vi.mock('../lib/advanced.js', () => ({
-  askAdvanced: async () => false,
+  askAdvanced: () => askAdvanced.fn(),
   gatedPrompt: async () => {},
   ensureFeature: () => true,
   loadFeatures: async () => {},
@@ -73,6 +74,7 @@ function catalog(...providers: Array<{ id: string; name: string; hookbaseProvide
 }
 
 beforeEach(() => {
+  askAdvanced.fn = async () => false;
   out.length = 0;
   for (const fn of [...Object.values(api), ...Object.values(prompts)]) fn.mockReset();
   api.getProviderCatalogEntry.mockResolvedValue({ error: 'not found', status: 404 });
@@ -266,5 +268,227 @@ describe('new subcommands', () => {
     api.updateSource.mockResolvedValue({ status: 200, data: { success: true } });
     await sources.sourcesUpdateCommand('wa', { signingSecret: ' new ', verifyToken: '' });
     expect(api.updateSource).toHaveBeenCalledWith('wa', { signingSecret: 'new', verifyToken: '' });
+  });
+});
+
+describe("secretSource 'either'", () => {
+  function interactive(provider: string) {
+    prompts.input.mockResolvedValueOnce('My Source');
+    prompts.search.mockResolvedValueOnce(provider);
+    // auto slug, transient (no), final confirm
+    prompts.confirm.mockResolvedValueOnce(true).mockResolvedValueOnce(false).mockResolvedValueOnce(true);
+  }
+
+  it('asks optionally: a blank answer sends no secret and Hookbase generates one', async () => {
+    catalog({ id: 'tally', name: 'Tally', hookbaseProvider: 'tally', secretSource: 'either' });
+    interactive('tally');
+    prompts.password.mockResolvedValueOnce('');
+    api.createSource.mockResolvedValue({ status: 200, data: { source: { id: 's1', slug: 'my-source', provider: 'tally', signingSecret: 'gen-tally' } } });
+    await sources.sourcesCreateCommand({});
+    expect(prompts.password).toHaveBeenCalledTimes(1);
+    const { message, validate } = prompts.password.mock.calls[0][0] as { message: string; validate: (v: string) => true | string };
+    expect(message).toContain('paste the one Tally issued, or leave blank');
+    expect(validate('')).toBe(true);
+    expect(api.createSource.mock.calls[0][3]).not.toHaveProperty('signingSecret');
+    expect(text()).toContain('gen-tally');
+  });
+
+  it('sends a pasted vendor secret', async () => {
+    catalog({ id: 'tally', name: 'Tally', hookbaseProvider: 'tally', secretSource: 'either' });
+    interactive('tally');
+    prompts.password.mockResolvedValueOnce(' vendor-secret ');
+    api.createSource.mockResolvedValue({ status: 200, data: { source: { id: 's1', slug: 'my-source', provider: 'tally', hasSigningSecret: true } } });
+    await sources.sourcesCreateCommand({});
+    expect(api.createSource.mock.calls[0][3]).toMatchObject({ signingSecret: 'vendor-secret' });
+    expect(text()).not.toContain('Shown once');
+  });
+
+  it('rotate-secret is allowed', async () => {
+    api.getSource.mockResolvedValue({ status: 200, data: { source: { id: 's1', slug: 'forms', provider: 'tally' } } });
+    catalog({ id: 'tally', name: 'Tally', hookbaseProvider: 'tally', secretSource: 'either' });
+    api.rotateSourceSecret.mockResolvedValue({ status: 200, data: { signingSecret: 'rotated' } });
+    await sources.sourcesRotateSecretCommand('forms', { yes: true });
+    expect(api.rotateSourceSecret).toHaveBeenCalledWith('forms');
+    expect(text()).toContain('rotated');
+  });
+});
+
+describe('header auth (verificationMethod)', () => {
+  const basicPair = Buffer.from('hookbase:generated-password-123').toString('base64');
+
+  it('create --verification-method bearer sends it and shows the token as the exact header', async () => {
+    api.createSource.mockResolvedValue({ status: 200, data: { source: {
+      id: 's1', slug: 'zap', provider: null, verificationMethod: 'bearer', verificationHeader: null,
+      signingSecret: 'tok_generated_0123456789', rejectInvalidSignatures: false,
+    } } });
+    await sources.sourcesCreateCommand({ name: 'zap', verificationMethod: 'Bearer' });
+    const adv = api.createSource.mock.calls[0][3];
+    expect(adv).toMatchObject({ verificationMethod: 'bearer' });
+    expect(adv).not.toHaveProperty('verificationHeader');
+    expect(adv).not.toHaveProperty('signingSecret');
+    expect(text()).toContain('[Bearer token]');
+    expect(text()).toContain('Shown once');
+    expect(text()).toContain('Authorization: Bearer tok_generated_0123456789');
+    expect(text()).toContain('Verify:   bearer token');
+    expect(text()).toContain('Reject invalid signatures');
+  });
+
+  it('create --verification-method header shows <header>: <token>', async () => {
+    api.createSource.mockResolvedValue({ status: 200, data: { source: {
+      id: 's1', slug: 'acme', provider: 'github', verificationMethod: 'header', verificationHeader: 'x-webhook-token',
+      signingSecret: 'tok_header_0123456789', rejectInvalidSignatures: true,
+    } } });
+    await sources.sourcesCreateCommand({ name: 'acme', provider: 'github', verificationMethod: 'header', verificationHeader: ' X-Webhook-Token ' });
+    expect(api.createSource.mock.calls[0][3]).toMatchObject({ verificationMethod: 'header', verificationHeader: 'X-Webhook-Token' });
+    expect(text()).toContain('X-Webhook-Token: tok_header_0123456789');
+    expect(text()).not.toContain('Reject invalid signatures');
+  });
+
+  it('create --verification-method basic shows the username, password and header', async () => {
+    api.createSource.mockResolvedValue({ status: 200, data: { source: {
+      id: 's1', slug: 'erp', provider: null, verificationMethod: 'basic', verificationHeader: null, signingSecret: basicPair,
+    } } });
+    await sources.sourcesCreateCommand({ name: 'erp', verificationMethod: 'basic' });
+    expect(text()).toContain('Username: hookbase');
+    expect(text()).toContain('Password: generated-password-123');
+    expect(text()).toContain(`Authorization: Basic ${basicPair}`);
+    // No rejectInvalidSignatures on the reply: no "it's off" hint.
+    expect(text()).not.toContain('Reject invalid signatures');
+  });
+
+  it('the advanced wizard asks to reject requests without the credential, defaulting to yes', async () => {
+    askAdvanced.fn = async () => true;
+    prompts.confirm.mockResolvedValueOnce(true); // reject: yes
+    prompts.confirm.mockResolvedValue(false); // dedup: no
+    api.createSource.mockResolvedValue({ status: 200, data: { source: {
+      id: 's1', slug: 'zap', provider: null, verificationMethod: 'bearer', signingSecret: 'tok_generated_0123456789', rejectInvalidSignatures: true,
+    } } });
+    await sources.sourcesCreateCommand({ name: 'zap', verificationMethod: 'bearer' });
+    const first = prompts.confirm.mock.calls[0][0] as { message: string; default: boolean };
+    expect(first.message).toContain('without the right credential');
+    expect(first.default).toBe(true);
+    expect(api.createSource.mock.calls[0][3]).toMatchObject({ verificationMethod: 'bearer', rejectInvalidSignatures: true });
+    expect(text()).not.toContain('Reject invalid signatures');
+  });
+
+  it('a "no" in the wizard is sent, and the reply saying off brings the hint', async () => {
+    askAdvanced.fn = async () => true;
+    prompts.confirm.mockResolvedValue(false);
+    api.createSource.mockResolvedValue({ status: 200, data: { source: {
+      id: 's1', slug: 'zap', provider: 'github', verificationMethod: 'bearer', signingSecret: 'tok_generated_0123456789', rejectInvalidSignatures: false,
+    } } });
+    await sources.sourcesCreateCommand({ name: 'zap', provider: 'github', verificationMethod: 'bearer' });
+    expect(prompts.confirm).toHaveBeenCalledWith(expect.objectContaining({ message: 'Reject requests without the right credential?' }));
+    // Asked once: the signature question isn't asked on top of it.
+    expect(prompts.confirm.mock.calls.filter((c) => String((c[0] as { message: string }).message).includes('Reject'))).toHaveLength(1);
+    expect(api.createSource.mock.calls[0][3]).toMatchObject({ rejectInvalidSignatures: false });
+    expect(text()).toContain('"Reject invalid signatures" is off');
+  });
+
+  it('a typed credential is sent and not echoed; the header shape is', async () => {
+    api.createSource.mockResolvedValue({ status: 200, data: { source: {
+      id: 's1', slug: 'zap', provider: null, verificationMethod: 'bearer', verificationHeader: null,
+      signingSecret: 'my-own-token-0123456789', hasSigningSecret: true, signingSecretLast4: '6789',
+    } } });
+    await sources.sourcesCreateCommand({ name: 'zap', verificationMethod: 'bearer', signingSecret: 'my-own-token-0123456789' });
+    expect(api.createSource.mock.calls[0][3]).toMatchObject({ verificationMethod: 'bearer', signingSecret: 'my-own-token-0123456789' });
+    expect(text()).not.toContain('Shown once');
+    expect(text()).toContain('Credential: set (6789)');
+    expect(text()).toContain('Authorization: Bearer <token>');
+  });
+
+  it.each([
+    [{ verificationMethod: 'token' }, 'Invalid --verification-method "token"'],
+    [{ verificationMethod: 'header' }, 'needs --verification-header'],
+    [{ verificationMethod: 'bearer', verificationHeader: 'X-Token' }, 'only applies with --verification-method header'],
+    [{ verificationHeader: 'X-Token' }, 'only applies with --verification-method header'],
+  ])('create refuses %o before any prompt or request', async (flags, message) => {
+    await sources.sourcesCreateCommand({ name: 'x', ...flags });
+    expect(api.createSource).not.toHaveBeenCalled();
+    expect(prompts.password).not.toHaveBeenCalled();
+    expect(text()).toContain(message);
+  });
+
+  it('interactive create with a header method skips the provider secret prompt', async () => {
+    catalog({ id: 'stripe', name: 'Stripe', hookbaseProvider: 'stripe', secretSource: 'provider' });
+    prompts.input.mockResolvedValueOnce('My Source');
+    prompts.search.mockResolvedValueOnce('stripe');
+    prompts.confirm.mockResolvedValueOnce(true).mockResolvedValueOnce(false).mockResolvedValueOnce(true);
+    api.createSource.mockResolvedValue({ status: 200, data: { source: {
+      id: 's1', slug: 'my-source', provider: 'stripe', verificationMethod: 'bearer', signingSecret: 'tok_generated_0123456789',
+    } } });
+    await sources.sourcesCreateCommand({ verificationMethod: 'bearer' });
+    expect(prompts.password).not.toHaveBeenCalled();
+    expect(api.createSource.mock.calls[0][3]).toMatchObject({ verificationMethod: 'bearer' });
+    expect(api.createSource.mock.calls[0][3]).not.toHaveProperty('signingSecret');
+    expect(text()).toContain('Hookbase will generate the credential');
+    expect(text()).toContain('Authorization: Bearer tok_generated_0123456789');
+  });
+
+  it('get shows the method and header; list tags the secret column', async () => {
+    api.getSource.mockResolvedValue({ status: 200, data: { source: {
+      id: 's1', name: 'acme', slug: 'acme', provider: null, isActive: true,
+      verificationMethod: 'header', verificationHeader: 'x-webhook-token', hasSigningSecret: true, signingSecretLast4: 'abcd',
+    } } });
+    await sources.sourcesGetCommand('acme', {});
+    expect(text()).toContain('Verify:      token in the x-webhook-token header');
+    expect(text()).toContain('Credential:  set (abcd)');
+
+    out.length = 0;
+    api.getSources.mockResolvedValue({ status: 200, data: { sources: [
+      { id: 's1', name: 'acme', slug: 'acme', provider: null, isActive: true, verificationMethod: 'header', verificationHeader: 'x-webhook-token', hasSigningSecret: true },
+      { id: 's2', name: 'zap', slug: 'zap', provider: 'github', isActive: true, verificationMethod: 'bearer', hasSigningSecret: true },
+      { id: 's3', name: 'gh', slug: 'gh', provider: 'github', isActive: true, verificationMethod: 'signature', hasSigningSecret: true },
+    ] } });
+    await sources.sourcesListCommand({});
+    expect(text()).toContain('s1 | acme | acme | none | set (header x-webhook-token)');
+    expect(text()).toContain('s2 | zap | zap | github | set (bearer)');
+    expect(text()).toContain('s3 | gh | gh | github | set |');
+  });
+
+  it('get has no Verify line for a signature source', async () => {
+    api.getSource.mockResolvedValue({ status: 200, data: { source: { id: 's1', name: 'gh', slug: 'gh', provider: 'github', isActive: true, verificationMethod: 'signature' } } });
+    await sources.sourcesGetCommand('gh', {});
+    expect(text()).not.toContain('Verify:');
+    expect(text()).toContain('Secret:');
+  });
+
+  it('update sends --verification-method and --verification-header and says what the sender must send', async () => {
+    api.updateSource.mockResolvedValue({ status: 200, data: { success: true } });
+    await sources.sourcesUpdateCommand('acme', { verificationMethod: 'header', verificationHeader: 'X-Webhook-Token' });
+    expect(api.updateSource).toHaveBeenCalledWith('acme', { verificationMethod: 'header', verificationHeader: 'X-Webhook-Token' });
+    expect(text()).toContain('X-Webhook-Token: <token>');
+    expect(text()).toContain('reveal-secret acme');
+  });
+
+  it('update passes a switch with its new credential through', async () => {
+    api.updateSource.mockResolvedValue({ status: 200, data: { success: true } });
+    await sources.sourcesUpdateCommand('erp', { verificationMethod: 'basic', signingSecret: 'ci:password-0123456789' });
+    expect(api.updateSource).toHaveBeenCalledWith('erp', { verificationMethod: 'basic', signingSecret: 'ci:password-0123456789' });
+  });
+
+  it('update leaves a lone --verification-header to the API (it keeps the current method)', async () => {
+    api.updateSource.mockResolvedValue({ status: 200, data: { success: true } });
+    await sources.sourcesUpdateCommand('acme', { verificationHeader: 'X-Other-Token' });
+    expect(api.updateSource).toHaveBeenCalledWith('acme', { verificationHeader: 'X-Other-Token' });
+  });
+
+  it.each([
+    [{ verificationMethod: 'hmac' }, 'Invalid --verification-method "hmac"'],
+    [{ verificationMethod: 'signature', verificationHeader: 'X-Token' }, 'only applies with --verification-method header'],
+  ])('update refuses %o without calling the API', async (flags, message) => {
+    await sources.sourcesUpdateCommand('acme', flags);
+    expect(api.updateSource).not.toHaveBeenCalled();
+    expect(text()).toContain(message);
+  });
+
+  it('rotate-secret rotates a header-auth credential even for a vendor-issued-secret provider', async () => {
+    api.getSource.mockResolvedValue({ status: 200, data: { source: { id: 's1', slug: 'pay', provider: 'stripe', verificationMethod: 'bearer' } } });
+    catalog({ id: 'stripe', name: 'Stripe', hookbaseProvider: 'stripe', secretSource: 'provider' });
+    api.rotateSourceSecret.mockResolvedValue({ status: 200, data: { signingSecret: 'tok_rotated_0123456789' } });
+    await sources.sourcesRotateSecretCommand('pay', { yes: true });
+    expect(api.rotateSourceSecret).toHaveBeenCalledWith('pay');
+    expect(text()).toContain('Authorization: Bearer tok_rotated_0123456789');
+    expect(text()).not.toContain('Stripe issues its own signing secret');
   });
 });

@@ -21,6 +21,18 @@ import {
   readSecretValue,
   type SecretInfo,
 } from '../lib/providerCatalog.js';
+import {
+  VERIFICATION_METHODS,
+  CREDENTIAL_TITLES,
+  isHeaderAuthMethod,
+  parseVerificationMethod,
+  headerTemplate,
+  describeVerification,
+  verificationTag,
+  credentialLines,
+  type VerificationMethod,
+  type HeaderAuthMethod,
+} from '../lib/headerAuth.js';
 
 /** Helper to check if an error is a prompt cancellation (Ctrl+C) */
 function isPromptCancelled(error: unknown): boolean {
@@ -58,8 +70,42 @@ function parseCsv(raw?: string): string[] | undefined {
 
 const IP_FILTER_MODES = ['none', 'allowlist', 'denylist', 'both'] as const;
 
-/** One-word secret state for tables. */
+/**
+ * Check --verification-method / --verification-header the way the API would, before any prompt or
+ * request. `method` undefined means the flag wasn't given (on update the API then keeps the
+ * current method, so a lone --verification-header is left to it).
+ */
+function readVerificationFlags(
+  rawMethod: string | undefined,
+  rawHeader: string | undefined,
+  isCreate: boolean,
+): { method?: VerificationMethod; header?: string } | { error: string } {
+  let method: VerificationMethod | undefined;
+  if (rawMethod !== undefined) {
+    method = parseVerificationMethod(rawMethod);
+    if (!method) {
+      return { error: `Invalid --verification-method "${rawMethod}" (valid: ${VERIFICATION_METHODS.join(', ')})` };
+    }
+  }
+  const header = rawHeader?.trim();
+  if (rawHeader !== undefined && !header) {
+    return { error: '--verification-header needs a header name, e.g. X-Webhook-Token' };
+  }
+  // On create an omitted method is 'signature'; on update it keeps the current one, which only the
+  // API knows, so a lone --verification-header (or a switch to header that keeps it) is left to it.
+  if (header && (method !== undefined ? method !== 'header' : isCreate)) {
+    return { error: '--verification-header only applies with --verification-method header' };
+  }
+  if (method === 'header' && !header && isCreate) {
+    return { error: '--verification-method header needs --verification-header <name> (the header the sender puts the token in, e.g. X-Webhook-Token)' };
+  }
+  return { method, header };
+}
+
+/** One-word secret state for tables, with the header-auth method when the source uses one. */
 function secretState(s: api.Source): string {
+  const tag = verificationTag(s.verificationMethod, s.verificationHeader);
+  if (tag) return `${s.hasSigningSecret ? 'set' : 'not set'} (${tag})`;
   if (s.verifiesWithoutSecret) return 'built-in';
   if (s.hasSigningSecret) return 'set';
   if (s.awaitingSigningSecret) return 'awaiting';
@@ -68,6 +114,10 @@ function secretState(s: api.Source): string {
 
 /** The secret line for `sources get`. */
 function secretDetail(s: api.Source): string {
+  if (isHeaderAuthMethod(s.verificationMethod)) {
+    if (s.hasSigningSecret) return s.signingSecretLast4 ? `set (${s.signingSecretLast4})` : 'set';
+    return logger.yellow('not set');
+  }
   if (s.verifiesWithoutSecret) return 'not needed (verified with a key Hookbase already has)';
   if (s.hasSigningSecret) return s.signingSecretLast4 ? `set (${s.signingSecretLast4})` : 'set';
   if (s.awaitingSigningSecret) return logger.yellow(`awaiting — only ${s.provider} can issue it; events are not verified until it is set`);
@@ -120,7 +170,20 @@ function validateSecretInput(label: string, required: boolean) {
  * Ask for (or explain the absence of) the signing secret, by the provider's catalog
  * `secretSource`. Returns the secret to send, or undefined to send none.
  */
-async function promptForSecret(provider: string, info: SecretInfo | undefined): Promise<string | undefined> {
+async function promptForSecret(
+  provider: string,
+  info: SecretInfo | undefined,
+  verification?: { method?: VerificationMethod; header?: string },
+): Promise<string | undefined> {
+  // Header auth: the secret is a static credential, not the provider's, so the provider's rules
+  // don't apply. The API generates one when none is sent (pass --signing-secret to choose it).
+  if (isHeaderAuthMethod(verification?.method)) {
+    logger.dim(
+      `Hookbase will generate the credential and show it once after the source is created. ` +
+      `Requests must carry ${headerTemplate(verification.method, verification.header)}.`,
+    );
+    return undefined;
+  }
   const plan = planSecret(provider, info);
   const label = info?.secretLabel ?? 'Signing secret';
   const name = info?.providerName ?? provider;
@@ -134,6 +197,15 @@ async function promptForSecret(provider: string, info: SecretInfo | undefined): 
       logger.dim(`Hookbase will generate the ${label.toLowerCase()} and show it once after the source is created.`);
       if (info?.secretInstruction) logger.dim(info.secretInstruction);
       return undefined;
+    case 'paste_or_generate': {
+      if (info?.secretInstruction) logger.dim(info.secretInstruction);
+      const value = await password({
+        message: `${label}${hint} — paste the one ${name} issued, or leave blank and Hookbase generates one for you to enter in ${name}:`,
+        mask: '*',
+        validate: validateSecretInput(label, false),
+      });
+      return value.trim() ? readSecretValue(value) : undefined;
+    }
     case 'prompt': {
       if (info?.secretInstruction) logger.dim(info.secretInstruction);
       const value = await password({
@@ -162,12 +234,51 @@ async function promptForSecret(provider: string, info: SecretInfo | undefined): 
   }
 }
 
+/**
+ * A header-auth credential and the exact header the sender must send. `secret` is null when the
+ * user typed it (it isn't echoed back): then only the header's shape is shown.
+ */
+function showHeaderAuthCredential(
+  method: HeaderAuthMethod,
+  header: string | null | undefined,
+  secret: string | null,
+  opts: { title: string; sender: string; rejectInvalid?: boolean },
+): void {
+  logger.log('');
+  if (secret) {
+    logger.box(opts.title, [
+      logger.yellow('Shown once — save it now:'),
+      '',
+      ...credentialLines(method, header, secret).map((line) => logger.bold(line)),
+      '',
+      `Configure ${opts.sender} to send this header with every webhook.`,
+    ].join('\n'));
+  } else {
+    logger.dim(`Configure ${opts.sender} to send ${headerTemplate(method, header)} with every webhook.`);
+  }
+  // The API turns rejection on for header auth unless told otherwise, so this shows only when the
+  // reply says it is off (an explicit "no").
+  if (opts.rejectInvalid === false) {
+    logger.dim('"Reject invalid signatures" is off for this source: requests without the credential are still accepted, marked unverified. Turn it on in the dashboard to refuse them.');
+  }
+}
+
 /** Show the secrets the create reply carries — once — and what to do with them. */
-function showCreatedSecrets(source: api.Source, opts: { secretProvided: boolean; info?: SecretInfo }): void {
+function showCreatedSecrets(
+  source: api.Source,
+  opts: { secretProvided: boolean; info?: SecretInfo; verificationHeader?: string },
+): void {
   const name = opts.info?.providerName ?? source.provider ?? 'the sender';
   const label = opts.info?.secretLabel ?? 'Signing secret';
 
-  if (source.signingSecret && !opts.secretProvided) {
+  if (isHeaderAuthMethod(source.verificationMethod)) {
+    const method = source.verificationMethod;
+    showHeaderAuthCredential(method, opts.verificationHeader ?? source.verificationHeader, opts.secretProvided ? null : source.signingSecret ?? null, {
+      title: CREDENTIAL_TITLES[method],
+      sender: source.provider ? name : 'the sender',
+      rejectInvalid: source.rejectInvalidSignatures,
+    });
+  } else if (source.signingSecret && !opts.secretProvided) {
     logger.log('');
     logger.box(label, [
       logger.yellow('Shown once — save it now:'),
@@ -252,6 +363,14 @@ async function runSourceAdvancedWizard(
   adv: NonNullable<Parameters<typeof api.createSource>[3]>,
   provider?: string,
 ): Promise<void> {
+  // Header auth: the API refuses requests without the credential by default, so the question
+  // defaults to yes (answering it sends the choice, which overrides that default).
+  if (isHeaderAuthMethod(adv.verificationMethod) && adv.rejectInvalidSignatures === undefined) {
+    adv.rejectInvalidSignatures = await confirm({
+      message: 'Reject requests without the right credential?',
+      default: true,
+    });
+  }
   // Signature verification (only meaningful when a provider is configured)
   if (provider && provider.length > 0 && adv.rejectInvalidSignatures === undefined) {
     adv.rejectInvalidSignatures = await confirm({
@@ -328,12 +447,20 @@ export async function sourcesCreateCommand(options: {
   signingSecret?: string;
   verifyToken?: string;
   catalogProvider?: string;
+  verificationMethod?: string;
+  verificationHeader?: string;
   yes?: boolean;
   json?: boolean;
   xml?: boolean;
   yaml?: boolean;
 }): Promise<void> {
   requireAuth();
+
+  const verification = readVerificationFlags(options.verificationMethod, options.verificationHeader, true);
+  if ('error' in verification) {
+    logger.error(verification.error);
+    return;
+  }
 
   let name = options.name;
   let slug = options.slug;
@@ -358,6 +485,8 @@ export async function sourcesCreateCommand(options: {
 
   // Advanced config assembled from flags and/or the interactive wizard.
   const adv: NonNullable<Parameters<typeof api.createSource>[3]> = {};
+  if (verification.method) adv.verificationMethod = verification.method;
+  if (verification.header) adv.verificationHeader = verification.header;
   if (options.description) adv.description = options.description;
   if (options.transient !== undefined) adv.transientMode = options.transient;
   if (options.methods !== undefined) adv.allowedMethods = parseMethods(options.methods);
@@ -437,7 +566,7 @@ export async function sourcesCreateCommand(options: {
       }
 
       if (signingSecret === undefined) {
-        signingSecret = await promptForSecret(provider, secretInfo);
+        signingSecret = await promptForSecret(provider, secretInfo, verification);
       }
       if (secretInfo?.verifyToken && options.verifyToken === undefined) {
         logger.dim(`Hookbase will generate the ${secretInfo.verifyToken.label.toLowerCase()} and show it after the source is created.`);
@@ -510,15 +639,18 @@ export async function sourcesCreateCommand(options: {
       `Slug:     ${source.slug}`,
       `Provider: ${source.provider || 'none'}`,
       ...(source.catalogProvider ? [`Catalog:  ${source.catalogProvider}`] : []),
+      ...(isHeaderAuthMethod(source.verificationMethod)
+        ? [`Verify:   ${describeVerification(source.verificationMethod, verification.header ?? source.verificationHeader)}`]
+        : []),
       `Methods:  ${(source.allowedMethods ?? source.allowed_methods ?? []).length > 0 ? (source.allowedMethods ?? source.allowed_methods ?? []).join(', ') : 'Any'}`,
       ``,
       `Ingest URL:`,
       source.ingestUrl ?? `${apiUrl}/ingest/${org?.slug}/${source.slug}`,
       ...(secretProvided && source.hasSigningSecret !== false
-        ? ['', `Signing secret: set${source.signingSecretLast4 ? ` (${source.signingSecretLast4})` : ''}`]
+        ? ['', `${isHeaderAuthMethod(source.verificationMethod) ? 'Credential' : 'Signing secret'}: set${source.signingSecretLast4 ? ` (${source.signingSecretLast4})` : ''}`]
         : []),
     ].join('\n'));
-    showCreatedSecrets(source, { secretProvided, info: secretInfo });
+    showCreatedSecrets(source, { secretProvided, info: secretInfo, verificationHeader: verification.header });
   }
 }
 
@@ -562,7 +694,10 @@ export async function sourcesGetCommand(
   logger.log(`Slug:        ${source.slug}`);
   logger.log(`Provider:    ${source.provider || 'none'}`);
   if (source.catalogProvider) logger.log(`Catalog:     ${source.catalogProvider}`);
-  logger.log(`Secret:      ${secretDetail(source)}`);
+  if (isHeaderAuthMethod(source.verificationMethod)) {
+    logger.log(`Verify:      ${describeVerification(source.verificationMethod, source.verificationHeader)}`);
+  }
+  logger.log(`${isHeaderAuthMethod(source.verificationMethod) ? 'Credential:' : 'Secret:    '}  ${secretDetail(source)}`);
   if (source.connection) {
     const c = source.connection;
     logger.log(`Connection:  ${c.provider} ${formatConnectionStatus(c.status)} (${c.environment}), recovery ${c.reconcileEnabled ? 'on' : 'off'}`);
@@ -595,12 +730,20 @@ export async function sourcesUpdateCommand(
     methods?: string;
     signingSecret?: string;
     verifyToken?: string;
+    verificationMethod?: string;
+    verificationHeader?: string;
     json?: boolean;
     xml?: boolean;
     yaml?: boolean;
   }
 ): Promise<void> {
   requireAuth();
+
+  const verification = readVerificationFlags(options.verificationMethod, options.verificationHeader, false);
+  if ('error' in verification) {
+    logger.error(verification.error);
+    return;
+  }
 
   const updateData: Parameters<typeof api.updateSource>[1] = {};
 
@@ -623,9 +766,14 @@ export async function sourcesUpdateCommand(
   if (options.inactive) updateData.isActive = false;
   if (options.transient !== undefined) updateData.transientMode = options.transient;
   if (options.methods !== undefined) updateData.allowedMethods = parseMethods(options.methods);
+  if (verification.method) updateData.verificationMethod = verification.method;
+  if (verification.header) updateData.verificationHeader = verification.header;
 
   if (Object.keys(updateData).length === 0) {
-    logger.error('No updates specified. Use --name, --provider, --description, --active, --inactive, --transient, --methods, --signing-secret or --verify-token');
+    logger.error(
+      'No updates specified. Use --name, --provider, --description, --active, --inactive, --transient, --methods, ' +
+      '--signing-secret, --verify-token, --verification-method or --verification-header',
+    );
     return;
   }
 
@@ -644,6 +792,15 @@ export async function sourcesUpdateCommand(
     // PATCH answers {success:true} only; read the source back for its new state.
     const updated = await api.getSource(sourceId);
     console.log(formatOutput(updated.data?.source ?? result.data, options.xml, options.yaml));
+    return;
+  }
+
+  if (isHeaderAuthMethod(verification.method)) {
+    // The credential isn't on the reply (or any read): say what the sender must now send.
+    logger.dim(
+      `Requests must now carry ${headerTemplate(verification.method, verification.header)}. ` +
+      `Print the credential with "hookbase inbound sources reveal-secret ${sourceId}".`,
+    );
   }
 }
 
@@ -703,8 +860,11 @@ export async function sourcesRotateSecretCommand(
     return;
   }
   const source = lookup.data.source;
-  const info = await lookupProviderSecretInfo(source.provider);
-  const refusal = rotateRefusal(source.provider, info);
+  // A header-auth source's credential is Hookbase's or the user's whatever the provider, so the
+  // API always rotates it; the provider's refusals are about its own signing secret.
+  const headerAuth = isHeaderAuthMethod(source.verificationMethod) ? source.verificationMethod : null;
+  const info = headerAuth ? undefined : await lookupProviderSecretInfo(source.provider);
+  const refusal = headerAuth ? null : rotateRefusal(source.provider, info);
   if (refusal) {
     logger.error(`Can't rotate this source's secret: ${refusal.reason.replace(/<source>/g, source.slug)}`);
     if (refusal.apiRejects) logger.dim('(The API rejects rotate-secret for this provider with a 400.)');
@@ -714,7 +874,7 @@ export async function sourcesRotateSecretCommand(
   try {
     if (!options.yes) {
       const confirmed = await confirm({
-        message: `Rotate the signing secret for source ${source.slug}? The old secret stops working immediately.`,
+        message: `Rotate the ${headerAuth ? 'credential' : 'signing secret'} for source ${source.slug}? The old one stops working immediately.`,
         default: false,
       });
       if (!confirmed) {
@@ -747,7 +907,14 @@ export async function sourcesRotateSecretCommand(
     return;
   }
 
-  if (result.data?.signingSecret) {
+  if (result.data?.signingSecret && headerAuth) {
+    showHeaderAuthCredential(headerAuth, source.verificationHeader, result.data.signingSecret, {
+      title: `New ${CREDENTIAL_TITLES[headerAuth].toLowerCase()}`,
+      sender: 'the sender',
+    });
+    logger.log('');
+    logger.warn('Hookbase now checks this credential. Until the sender sends it, its requests fail verification.');
+  } else if (result.data?.signingSecret) {
     const name = info?.providerName ?? source.provider ?? 'the sender';
     const label = info?.secretLabel ?? 'Signing secret';
     logger.log('');

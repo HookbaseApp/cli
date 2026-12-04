@@ -239,6 +239,11 @@ export type SecretPlan =
   | { action: 'prompt_public_key'; required: true }
   /** Don't ask: Hookbase generates it and the create reply shows it once. */
   | { action: 'generated' }
+  /**
+   * `either`: the vendor issues a secret and also takes one typed in. Ask optionally: paste the
+   * vendor's, or leave it blank and Hookbase generates one (shown once) to paste into the vendor.
+   */
+  | { action: 'paste_or_generate' }
   /** Don't ask, and say why. */
   | { action: 'skip'; reason: string }
   /** The catalog couldn't say: offer an optional prompt and let the API decide. */
@@ -258,6 +263,8 @@ export function planSecret(provider: string, info: SecretInfo | undefined): Secr
       return { action: 'prompt_public_key', required: true };
     case 'operator':
       return { action: 'generated' };
+    case 'either':
+      return { action: 'paste_or_generate' };
     case 'built_in':
       return { action: 'skip', reason: `${name} is verified with a key Hookbase already has — there is no secret to enter.` };
     case 'none':
@@ -287,8 +294,9 @@ export function afterRegistrationNote(provider: string, name = provider, afterRe
 }
 
 /**
- * Why rotate-secret shouldn't run for a provider, or null when it can. Only secrets Hookbase
- * generated (`operator`) can be rotated by Hookbase. `apiRejects` says whether the API itself
+ * Why rotate-secret shouldn't run for a provider, or null when it can. Only providers that take a
+ * secret Hookbase generates (`operator`, and `either`, whose vendor also accepts one typed in) can
+ * be rotated by Hookbase. `apiRejects` says whether the API itself
  * would answer 400 — it does for every case here except a vendor that doesn't sign at all, where
  * a rotated secret is merely never checked.
  */
@@ -307,6 +315,9 @@ export function rotateRefusal(
     };
   }
   switch (info?.secretSource) {
+    case 'operator':
+    case 'either':
+      return null;
     case 'provider':
       return {
         reason: `${name} issues its own signing secret — Hookbase can't generate a valid one. ` +

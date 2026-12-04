@@ -61,6 +61,29 @@ describe('source secret wiring', () => {
     expect(call(1).body).not.toHaveProperty('catalogProvider');
   });
 
+  it('createSource sends verificationMethod and verificationHeader only when given', async () => {
+    const api = await import('./api.js');
+    respond({ source: { id: 's1' } });
+    respond({ source: { id: 's2' } });
+    await api.createSource('n', 'n', undefined, { verificationMethod: 'header', verificationHeader: 'X-Webhook-Token' });
+    await api.createSource('n', 'n', 'github');
+    expect(call(0).body).toMatchObject({ verificationMethod: 'header', verificationHeader: 'X-Webhook-Token' });
+    expect(call(0).body).not.toHaveProperty('provider');
+    expect(call(0).body).not.toHaveProperty('verification_method');
+    expect(call(1).body).not.toHaveProperty('verificationMethod');
+    expect(call(1).body).not.toHaveProperty('verificationHeader');
+  });
+
+  it('updateSource sends verificationMethod and verificationHeader only when given', async () => {
+    const api = await import('./api.js');
+    respond({ success: true });
+    respond({ success: true });
+    await api.updateSource('s1', { verificationMethod: 'bearer', signingSecret: 'token-0123456789abcdef' });
+    await api.updateSource('s1', { name: 'x' });
+    expect(call(0).body).toEqual({ verificationMethod: 'bearer', signingSecret: 'token-0123456789abcdef' });
+    expect(call(1).body).toEqual({ name: 'x' });
+  });
+
   it('updateSource sends signingSecret (null clears) and verifyToken', async () => {
     const api = await import('./api.js');
     respond({ success: true });
