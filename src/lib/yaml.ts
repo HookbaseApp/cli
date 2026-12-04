@@ -1,6 +1,21 @@
+/**
+ * Characters a plain scalar must not carry to the terminal: C0 controls, DEL, C1 controls (0x9b
+ * starts an escape sequence on some terminals), bidi overrides and the Unicode line separators.
+ * Values can be untrusted text (a receiver's response in the shadow log), so these are quoted and
+ * escaped rather than printed raw.
+ */
+const UNSAFE_CHARS = /[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069\u2028\u2029]/;
+const UNSAFE_CHARS_GLOBAL = new RegExp(UNSAFE_CHARS.source, 'g');
+
+/** A double-quoted YAML scalar: JSON's escapes, plus \uXXXX for what JSON.stringify leaves raw. */
+function quoteYaml(value: string): string {
+  return JSON.stringify(value).replace(UNSAFE_CHARS_GLOBAL, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`);
+}
+
 /** True for scalars that would otherwise be misread (empty, numeric-looking, YAML keyword, etc). */
 function needsQuoting(value: string): boolean {
   if (value === '') return true;
+  if (UNSAFE_CHARS.test(value)) return true;
   if (/^\s|\s$/.test(value)) return true;
   if (value.includes('\n')) return true;
   if (/^(true|false|null|yes|no|on|off|~)$/i.test(value)) return true;
@@ -15,7 +30,7 @@ function needsQuoting(value: string): boolean {
 
 function scalarToYaml(value: unknown): string {
   if (value === null || value === undefined) return 'null';
-  if (typeof value === 'string') return needsQuoting(value) ? JSON.stringify(value) : value;
+  if (typeof value === 'string') return needsQuoting(value) ? quoteYaml(value) : value;
   return String(value);
 }
 

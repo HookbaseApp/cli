@@ -10,6 +10,7 @@ import {
 
 import { requireAuth } from '../lib/requireAuth.js';
 import { formatOutput } from '../lib/output.js';
+import { isShadowDestination, shadowErrorMessage } from '../lib/shadow.js';
 
 /** Helper to check if an error is a prompt cancellation (Ctrl+C) */
 function isPromptCancelled(error: unknown): boolean {
@@ -107,12 +108,13 @@ export async function destinationsListCommand(options: { json?: boolean; xml?: b
   }
 
   logger.table(
-    ['ID', 'Name', 'Slug', 'Type', 'URL / Target', 'Method', 'Status', 'Deliveries'],
+    ['ID', 'Name', 'Slug', 'Type', 'Purpose', 'URL / Target', 'Method', 'Status', 'Deliveries'],
     destinations.map((d: any) => [
       d.id,
       d.name,
       d.slug || '-',
       d.type || 'http',
+      isShadowDestination(d) ? logger.cyan('shadow') : 'live',
       (() => {
         const type = d.type || 'http';
         // Non-HTTP destinations have no URL: show the first config row (bucket, queue, event type).
@@ -203,6 +205,9 @@ async function runDestinationAdvancedWizard(
     if (queueLimit && dest.throttle) dest.throttle.queueLimit = queueLimit;
   }, undefined);
 
+  // A shadow destination is HTTP without a static IP, so neither question applies.
+  if (dest.purpose === 'shadow') return;
+
   // Static IP delivery (Pro+)
   await gatedPrompt('static_ip', 'Static IP delivery', async () => {
     dest.useStaticIp = await confirm({ message: 'Deliver from a dedicated static IP?', default: false });
@@ -254,6 +259,7 @@ export async function destinationsCreateCommand(options: {
   eventTypePrefix?: string;
   application?: string;
   allowUnverifiedSources?: boolean;
+  shadow?: boolean;
   yes?: boolean;
   json?: boolean;
   xml?: boolean;
@@ -263,6 +269,16 @@ export async function destinationsCreateCommand(options: {
 
   if (options.type !== undefined && !(api.DESTINATION_TYPES as readonly string[]).includes(options.type)) {
     logger.error(`Invalid --type "${options.type}" (use ${api.DESTINATION_TYPES.join('|')})`);
+    return;
+  }
+  // A shadow destination is an HTTP one without a static IP (the API refuses anything else with
+  // SHADOW_DESTINATION_HTTP_ONLY / SHADOW_STATIC_IP_UNSUPPORTED); say so before any prompt or call.
+  if (options.shadow && options.type !== undefined && options.type !== 'http') {
+    logger.error(`--shadow makes an HTTP destination, so it can't be combined with --type ${options.type}. Leave out --type, or use --type http.`);
+    return;
+  }
+  if (options.shadow && options.staticIp === true) {
+    logger.error("--shadow can't be combined with --static-ip: a shadow destination can't use a static IP.");
     return;
   }
   const bridgeFlags: BridgeFlags = {
@@ -317,7 +333,7 @@ export async function destinationsCreateCommand(options: {
 
   // Feature-gated flags — validate against the plan up front.
   const gatedFlagUsed =
-    options.throttleMode !== undefined || options.staticIp === true ||
+    options.throttleMode !== undefined || options.staticIp === true || options.shadow === true ||
     (options.type !== undefined && destTypeFeature(options.type) !== null);
   const anyAdvancedFlag = gatedFlagUsed || options.staticIp === false ||
     !!flagHeaders || options.authType !== undefined || options.timeout !== undefined ||
@@ -370,7 +386,9 @@ export async function destinationsCreateCommand(options: {
     }
     const feat = options.type !== undefined ? destTypeFeature(options.type) : null;
     if (feat && !ensureFeature(feat.key, feat.label)) return;
+    if (options.shadow && !ensureFeature('shadow_routes', 'Shadow traffic')) return;
   }
+  if (options.shadow) dest.purpose = 'shadow';
 
   if (options.type === 'bridge') {
     // A bridge publishes outbound events (any plan); it has no URL, headers, auth or static IP.
@@ -425,7 +443,9 @@ export async function destinationsCreateCommand(options: {
 
     if (!options.yes && !options.name) {
       const confirmed = await confirm({
-        message: isHttp ? `Create destination "${name}" pointing to ${url}?` : `Create ${dest.type} destination "${name}"?`,
+        message: isHttp
+          ? `Create ${dest.purpose === 'shadow' ? 'shadow ' : ''}destination "${name}" pointing to ${url}?`
+          : `Create ${dest.type} destination "${name}"?`,
         default: true,
       });
       if (!confirmed) {
@@ -453,7 +473,7 @@ export async function destinationsCreateCommand(options: {
 
   if (result.error) {
     spinner.fail('Failed to create destination');
-    logger.error(result.error);
+    logger.error(shadowErrorMessage(result));
     return;
   }
 
@@ -472,6 +492,8 @@ export async function destinationsCreateCommand(options: {
       `Name:   ${created.name}`,
       `Type:   ${type}`,
     ];
+    // Purpose shows only for a shadow destination: it's what was asked for, and an older API sends none.
+    if (isShadowDestination(created)) lines.push('Purpose: shadow');
     if (type === 'http') {
       lines.push(`URL:    ${created.url}`, `Method: ${created.method}`);
     } else {
@@ -485,6 +507,14 @@ export async function destinationsCreateCommand(options: {
       logger.log('');
       logger.log(`Signing secret (shown once): ${logger.bold(created.signingSecret)}`);
       logger.dim('Every delivery is signed with it. Store it now; later use "hookbase destinations reveal-secret ' + created.id + '".');
+    }
+    if (isShadowDestination(created)) {
+      logger.log('');
+      logger.dim('It receives nothing until a route sends it copies. Route a share of a source\'s events to it:');
+      logger.dim(`  hookbase inbound routes create --source <source> --destination ${created.slug || created.id} --sample-rate 5%`);
+    } else if (options.shadow) {
+      // Asked for shadow, got no purpose back: an API from before shadow traffic ignored the field.
+      logger.warn('The API did not confirm a shadow destination; check it with "hookbase inbound destinations get ' + created.id + '".');
     }
   }
 }
@@ -529,6 +559,7 @@ export async function destinationsGetCommand(
   logger.log(`Name:        ${dest.name}`);
   logger.log(`Slug:        ${dest.slug}`);
   logger.log(`Type:        ${destType}`);
+  logger.log(`Purpose:     ${isShadowDestination(dest) ? logger.cyan('shadow') + logger.dimText(' (gets sampled, scrubbed copies; see each route\'s shadow-log)') : 'live'}`);
   if (isHttp) {
     logger.log(`URL:         ${dest.url}`);
     logger.log(`Method:      ${dest.method}`);
@@ -638,7 +669,7 @@ export async function destinationsUpdateCommand(
 
   if (result.error) {
     spinner.fail('Failed to update destination');
-    logger.error(result.error);
+    logger.error(shadowErrorMessage(result));
     return;
   }
 

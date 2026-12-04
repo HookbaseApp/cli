@@ -1264,6 +1264,13 @@ export const DESTINATION_TYPES = [
 export type DestinationType = (typeof DESTINATION_TYPES)[number];
 
 /**
+ * A destination's purpose (api/src/utils/shadow.ts DESTINATION_PURPOSES, migration 0153). A shadow
+ * destination gets sampled, scrubbed copies instead of deliveries. Set on create, never changed.
+ */
+export const DESTINATION_PURPOSES = ['live', 'shadow'] as const;
+export type DestinationPurpose = (typeof DESTINATION_PURPOSES)[number];
+
+/**
  * A bridge destination's config (api/src/types/warehouse.ts bridgeConfigSchema, strict). The event
  * type is fixed, or read from a payload field and optionally prefixed.
  */
@@ -1317,6 +1324,8 @@ export interface Destination {
   hasSigningSecret?: boolean;
   /** Create response only, HTTP destinations only: the signing secret, shown once. */
   signingSecret?: string | null;
+  /** 'live' or 'shadow' on every response; an API from before shadow traffic sends none (read it as live). */
+  purpose?: DestinationPurpose;
 }
 
 /** `GET /destinations/:id/reveal-secret` and `POST /destinations/:id/rotate-secret`. */
@@ -1377,6 +1386,8 @@ export async function createDestination(data: {
   fieldMapping?: Array<{ source: string; target: string; type: string; default?: string }>;
   batchSize?: number;
   batchWindowSeconds?: number;
+  /** Omit for a live destination (the API default). 'shadow' needs type http and no static IP. */
+  purpose?: DestinationPurpose;
 }): Promise<ApiResponse<{ destination: Destination }>> {
 
   // Generate slug from name if not provided
@@ -1398,9 +1409,11 @@ export async function createDestination(data: {
     fieldMapping: data.fieldMapping,
     batchSize: data.batchSize,
     batchWindowSeconds: data.batchWindowSeconds,
+    purpose: data.purpose,
   });
 }
 
+// updateDestination has no purpose: PATCH refuses a change with 409 PURPOSE_IMMUTABLE.
 export async function updateDestination(
   destId: string,
   data: {
@@ -1556,6 +1569,10 @@ export interface Route {
   heldCount?: number;
   /** True when there are more held deliveries than heldCount says. */
   heldCountCapped?: boolean;
+  /** Read-only: the destination's purpose. A route to a shadow destination is a shadow route. */
+  mode?: DestinationPurpose;
+  /** A shadow route's share of matching events copied, 0.0001 to 1; null on a live route. */
+  sampleRate?: number | null;
 }
 
 /** The API stops counting held rows here (api/src/utils/holds.ts HELD_COUNT_CAP). */
@@ -1607,6 +1624,8 @@ export async function createRoute(data: {
   failureThreshold?: number;
   /** Omit to keep the API default (true). */
   holdOnCircuitOpen?: boolean;
+  /** Shadow routes only (0.0001 to 1; the API default is 1). A live route answers 400 SAMPLE_RATE_NOT_ALLOWED. */
+  sampleRate?: number;
 }): Promise<ApiResponse<{ route: Route }>> {
 
   return request<{ route: Route }>('POST', `/api/routes`, {
@@ -1631,6 +1650,7 @@ export async function createRoute(data: {
     notifyEmails: data.notifyEmails,
     failureThreshold: data.failureThreshold,
     holdOnCircuitOpen: data.holdOnCircuitOpen,
+    sampleRate: data.sampleRate,
   });
 }
 
@@ -1647,6 +1667,8 @@ export async function updateRoute(
     priority?: number;
     isActive?: boolean;
     holdOnCircuitOpen?: boolean;
+    /** Shadow routes only (0.0001 to 1). */
+    sampleRate?: number;
   }
 ): Promise<ApiResponse<{ success: boolean }>> {
 
@@ -1662,12 +1684,57 @@ export async function updateRoute(
     priority: data.priority,
     isActive: data.isActive,
     holdOnCircuitOpen: data.holdOnCircuitOpen,
+    sampleRate: data.sampleRate,
   });
 }
 
 export async function deleteRoute(routeId: string): Promise<ApiResponse<{ success: boolean }>> {
 
   return request<{ success: boolean }>('DELETE', `/api/routes/${routeId}`);
+}
+
+/** The shadow log's statuses (api migration 0153 shadow_deliveries.status). */
+export type ShadowDeliveryStatus = 'sending' | 'delivered' | 'failed' | 'skipped' | 'unknown';
+
+/**
+ * One sampled event on a shadow route (GET /api/routes/:id/shadow-deliveries). Shadow copies
+ * never create deliveries rows, so this log is the only record of them.
+ */
+export interface ShadowDelivery {
+  id: string;
+  eventId: string;
+  routeId: string;
+  destinationId: string;
+  status: ShadowDeliveryStatus | string;
+  /** Why a copy was skipped or failed (expired, timeout, http_status, ...); null when delivered. */
+  reason: string | null;
+  statusCode: number | null;
+  latencyMs: number | null;
+  error: string | null;
+  /** The receiver's response, cut short by the API. Untrusted text. */
+  responseExcerpt: string | null;
+  /** How many values the redaction scrubber replaced in this copy. */
+  scrubbedValues: number | null;
+  createdAt: string;
+  completedAt: string | null;
+}
+
+/** The API clamps limit to this. */
+export const SHADOW_DELIVERIES_MAX_LIMIT = 100;
+
+/** Newest first. Pass nextCursor back verbatim for the next page; null means no more. */
+export async function getRouteShadowDeliveries(
+  routeId: string,
+  options?: { limit?: number; cursor?: string }
+): Promise<ApiResponse<{ shadowDeliveries: ShadowDelivery[]; nextCursor: string | null }>> {
+  const params = new URLSearchParams();
+  if (options?.limit !== undefined) params.set('limit', String(options.limit));
+  if (options?.cursor) params.set('cursor', options.cursor);
+  const query = params.toString();
+  return request<{ shadowDeliveries: ShadowDelivery[]; nextCursor: string | null }>(
+    'GET',
+    `/api/routes/${encodeURIComponent(routeId)}/shadow-deliveries${query ? `?${query}` : ''}`
+  );
 }
 
 export interface RouteCircuitStatus {

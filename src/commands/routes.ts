@@ -7,6 +7,10 @@ import { askAdvanced, gatedPrompt, ensureFeature, loadFeatures } from '../lib/ad
 
 import { requireAuth } from '../lib/requireAuth.js';
 import { formatOutput } from '../lib/output.js';
+import {
+  formatRouteMode, formatSampleRate, formatShadowStatus, isShadowDestination, isShadowRoute, parseSampleRate,
+  sanitizeTerminalText, shadowErrorMessage, shadowReasonText, truncateText,
+} from '../lib/shadow.js';
 
 /** Helper to check if an error is a prompt cancellation (Ctrl+C) */
 function isPromptCancelled(error: unknown): boolean {
@@ -136,6 +140,7 @@ async function runRouteAdvancedWizard(
   routeData: NonNullable<Parameters<typeof api.createRoute>[0]>,
   channelLinks: string[],
   primaryDestinationId: string,
+  shadow = false,
 ): Promise<void> {
   // ---- Filter (ungated) ----
   const filterChoice = await select({
@@ -195,9 +200,18 @@ async function runRouteAdvancedWizard(
     }
   }, undefined);
 
+  // A shadow route's copies never fail over, open a circuit or raise failure alerts (the shadow
+  // consumer touches none of them), so the rest of the wizard doesn't apply.
+  if (shadow) {
+    logger.dim('  Failover, the circuit breaker and failure notifications don\'t apply to a shadow route.');
+    return;
+  }
+
   // ---- Failover destinations (failover) ----
   await gatedPrompt('failover', 'Failover destinations', async () => {
-    const dests = ((await api.getDestinations()).data?.destinations || []).filter((d) => d.id !== primaryDestinationId);
+    // Failover targets are live destinations only (the API refuses a shadow one).
+    const dests = ((await api.getDestinations()).data?.destinations || [])
+      .filter((d) => d.id !== primaryDestinationId && !isShadowDestination(d));
     if (dests.length === 0) { logger.dim('  No other destinations to fail over to'); return; }
     const picked = await checkbox({
       message: 'Failover destinations (max 3):',
@@ -250,6 +264,11 @@ async function runRouteAdvancedWizard(
   }, undefined);
 }
 
+/** Said when a --sample-rate had more precision than the API keeps. */
+function roundedNote(rate: number): string {
+  return `Sample rate rounded to ${formatSampleRate(rate)} (Hookbase keeps it in steps of 0.01%).`;
+}
+
 function formatCircuit(state?: string): string {
   switch (state) {
     case 'closed': return logger.green('closed');
@@ -288,15 +307,17 @@ export async function routesListCommand(options: { json?: boolean; xml?: boolean
 
   logger.table(
     // GET /routes carries no delivery count (the old Deliveries column always read 0); show the circuit.
-    ['ID', 'Name', 'Source', 'Destination', 'Priority', 'Status', 'Circuit'],
+    // A shadow route has no circuit (its copies never open one), so its Circuit cell is '-'.
+    ['ID', 'Name', 'Source', 'Destination', 'Mode', 'Priority', 'Status', 'Circuit'],
     routes.map((r: any) => [
       r.id || '-',
       r.name || '-',
       r.source_name || r.sourceName || r.source_id || r.sourceId || '-',
       r.destination_name || r.destinationName || r.destination_id || r.destinationId || '-',
+      isShadowRoute(r) ? logger.cyan(formatRouteMode(r)) : formatRouteMode(r),
       String(r.priority ?? 0),
       (r.is_active ?? r.isActive) ? logger.green('active') : logger.dimText('inactive'),
-      formatCircuit(r.circuitState),
+      isShadowRoute(r) ? logger.dimText('-') : formatCircuit(r.circuitState),
     ])
   );
 }
@@ -339,6 +360,10 @@ async function applyRouteAdvancedFlags(
       const id = resolveOne(token, dests);
       if (!id) { logger.error(`Failover destination "${token}" not found`); return false; }
       if (id === primaryDestinationId) { logger.error('Failover destinations cannot include the primary destination'); return false; }
+      if (dests.some((d) => d.id === id && isShadowDestination(d))) {
+        logger.error(`Failover destination "${token}" is a shadow destination; failover destinations must be live ones`);
+        return false;
+      }
       ids.push(id);
     }
     if (ids.length > 0) {
@@ -389,12 +414,23 @@ export async function routesCreateCommand(options: {
   notifyChannel?: string[];
   /** --hold-on-circuit-open / --no-hold-on-circuit-open; undefined keeps the API default (hold). */
   holdOnCircuitOpen?: boolean;
+  /** Shadow routes only: a fraction (0.05) or a percentage (5%). */
+  sampleRate?: string;
   yes?: boolean;
   json?: boolean;
   xml?: boolean;
   yaml?: boolean;
 }): Promise<void> {
   requireAuth();
+
+  // Checked before any call, so a typo doesn't cost a round trip (or a half-answered wizard).
+  let sampleRate: number | undefined;
+  if (options.sampleRate !== undefined) {
+    const parsed = parseSampleRate(options.sampleRate);
+    if (!parsed.ok) { logger.error(parsed.error); return; }
+    sampleRate = parsed.rate;
+    if (parsed.rounded && !(options.json || options.xml || options.yaml)) logger.dim(roundedNote(parsed.rate));
+  }
 
   let name = options.name;
   let sourceId = options.source;
@@ -437,7 +473,55 @@ export async function routesCreateCommand(options: {
       if (!rid) { logger.error(`Destination "${destinationId}" not found`); return; }
       destinationId = rid;
     } else {
-      destinationId = await select({ message: 'Select destination:', choices: destinations.map((d) => ({ name: `${d.name} (${d.url || d.type || d.slug})`, value: d.id })) });
+      destinationId = await select({
+        message: 'Select destination:',
+        choices: destinations.map((d) => ({ name: `${d.name} (${d.url || d.type || d.slug})${isShadowDestination(d) ? ' [shadow]' : ''}`, value: d.id })),
+      });
+    }
+
+    // Shadow traffic: the route's mode is its destination's purpose. Refuse what the API would
+    // (SAMPLE_RATE_NOT_ALLOWED, SHADOW_ROUTE_FAILOVER) before asking anything else. A destination
+    // without a purpose (an API from before shadow traffic) is left for the API to judge.
+    const chosen = destinations.find((d) => d.id === destinationId);
+    const shadow = !!chosen && isShadowDestination(chosen);
+    if (sampleRate !== undefined && chosen?.purpose === 'live') {
+      logger.error(`--sample-rate applies only to a route to a shadow destination, and "${chosen.name}" is live (a live route delivers every matching event). Create a shadow destination with "hookbase inbound destinations create --shadow".`);
+      return;
+    }
+    if (shadow && options.failover !== undefined) {
+      logger.error(`"${chosen!.name}" is a shadow destination, and a shadow route can't have failover destinations. Leave out --failover.`);
+      return;
+    }
+    if (shadow) {
+      await loadFeatures();
+      if (!ensureFeature('shadow_routes', 'Shadow traffic')) return;
+      const noEffect = [
+        options.failoverAfter !== undefined && '--failover-after',
+        options.circuitCooldown !== undefined && '--circuit-cooldown',
+        options.circuitFailures !== undefined && '--circuit-failures',
+        options.holdOnCircuitOpen !== undefined && '--[no-]hold-on-circuit-open',
+        options.notifyEmails !== undefined && '--notify-emails',
+        options.notifyChannel !== undefined && options.notifyChannel.length > 0 && '--notify-channel',
+      ].filter(Boolean);
+      if (noEffect.length > 0 && !(options.json || options.xml || options.yaml)) {
+        logger.warn(`${noEffect.join(', ')} ${noEffect.length === 1 ? 'has' : 'have'} no effect on a shadow route: its copies never fail over, open a circuit or send failure notifications.`);
+      }
+      // The share to copy: asked in the interactive path, 100% (the API default) otherwise.
+      if (sampleRate === undefined && !options.name) {
+        const raw = await input({
+          message: 'Sample rate (share of matching events to copy, e.g. 5% or 0.05):',
+          default: '100%',
+          validate: (value) => {
+            const parsed = parseSampleRate(value);
+            return parsed.ok || parsed.error;
+          },
+        });
+        const parsed = parseSampleRate(raw);
+        if (parsed.ok) {
+          sampleRate = parsed.rate;
+          if (parsed.rounded) logger.dim(roundedNote(parsed.rate));
+        }
+      }
     }
 
     // Basic-path priority prompt (interactive only, no --priority given).
@@ -458,7 +542,7 @@ export async function routesCreateCommand(options: {
     // Advanced wizard (interactive) — skipped when -n, --yes, or advanced flags given.
     if (await askAdvanced('route', options.yes || anyAdvancedFlag || !!options.name)) {
       await loadFeatures();
-      await runRouteAdvancedWizard(routeData, channelLinks, destinationId!);
+      await runRouteAdvancedWizard(routeData, channelLinks, destinationId!, shadow);
     }
 
     if (!options.yes && !options.name) {
@@ -479,13 +563,14 @@ export async function routesCreateCommand(options: {
   routeData.destinationId = destinationId!;
   routeData.priority = priority;
   if (options.holdOnCircuitOpen !== undefined) routeData.holdOnCircuitOpen = options.holdOnCircuitOpen;
+  if (sampleRate !== undefined) routeData.sampleRate = sampleRate;
 
   const spinner = logger.spinner('Creating route...');
   const result = await api.createRoute(routeData);
 
   if (result.error) {
     spinner.fail('Failed to create route');
-    logger.error(result.error);
+    logger.error(shadowErrorMessage(result));
     return;
   }
 
@@ -507,14 +592,19 @@ export async function routesCreateCommand(options: {
   }
 
   if (route) {
-    logger.log('');
-    logger.box('Route Created', [
+    const lines = [
       `ID:          ${route.id}`,
       `Name:        ${route.name}`,
       `Source:      ${route.source_name || (route as any).sourceName || route.source_id || (route as any).sourceId}`,
       `Destination: ${route.destination_name || (route as any).destinationName || route.destination_id || (route as any).destinationId}`,
       `Priority:    ${route.priority}`,
-    ].join('\n'));
+    ];
+    if (route.mode !== undefined) lines.push(`Mode:        ${formatRouteMode(route)}`);
+    logger.log('');
+    logger.box('Route Created', lines.join('\n'));
+    if (isShadowRoute(route)) {
+      logger.dim(`Copies show in the shadow log: hookbase inbound routes shadow-log ${route.id}`);
+    }
   }
 }
 
@@ -555,9 +645,20 @@ export async function routesGetCommand(
   logger.log(`Source:      ${route.source_name || route.sourceName || route.source_id || route.sourceId}`);
   logger.log(`Destination: ${route.destination_name || route.destinationName || route.destination_id || route.destinationId}`);
   logger.log(`Priority:    ${route.priority}`);
+  const shadow = isShadowRoute(route);
+  if (route.mode !== undefined) {
+    logger.log(`Mode:        ${shadow ? logger.cyan('shadow') + logger.dimText(' (sampled, scrubbed copies; no deliveries)') : 'live'}`);
+  }
+  if (shadow) logger.log(`Sample Rate: ${formatSampleRate(route.sampleRate)} of matching events`);
   logger.log(`Status:      ${(route.is_active ?? route.isActive) ? logger.green('active') : logger.red('inactive')}`);
   if (route.filter_id || route.filterId) logger.log(`Filter:      ${route.filter_id || route.filterId}`);
   if (route.transform_id || route.transformId) logger.log(`Transform:   ${route.transform_id || route.transformId}`);
+  if (shadow) {
+    // Copies never open a circuit, hold or create deliveries; their outcomes are in the shadow log.
+    logger.log(`Shadow Log:  ${logger.dimText(`hookbase inbound routes shadow-log ${route.id}`)}`);
+    logger.log('');
+    return;
+  }
   if (route.circuitState) logger.log(`Circuit:     ${formatCircuit(route.circuitState)}`);
   // The API stores true by default, so only an explicit false dead-letters. Routes have no FIFO or
   // polling mode; inbound holds need a plan with the circuit breaker (Pro, Business).
@@ -582,6 +683,8 @@ export async function routesUpdateCommand(
     active?: boolean;
     inactive?: boolean;
     holdOnCircuitOpen?: boolean;
+    /** Shadow routes only; the API refuses it on a live route (SAMPLE_RATE_NOT_ALLOWED). */
+    sampleRate?: string;
     json?: boolean;
     xml?: boolean;
     yaml?: boolean;
@@ -590,6 +693,13 @@ export async function routesUpdateCommand(
   requireAuth();
 
   const updateData: Parameters<typeof api.updateRoute>[1] = {};
+
+  if (options.sampleRate !== undefined) {
+    const parsed = parseSampleRate(options.sampleRate);
+    if (!parsed.ok) { logger.error(parsed.error); return; }
+    updateData.sampleRate = parsed.rate;
+    if (parsed.rounded && !(options.json || options.xml || options.yaml)) logger.dim(roundedNote(parsed.rate));
+  }
 
   if (options.name) updateData.name = options.name;
   if (options.source) updateData.sourceId = options.source;
@@ -600,7 +710,7 @@ export async function routesUpdateCommand(
   if (options.holdOnCircuitOpen !== undefined) updateData.holdOnCircuitOpen = options.holdOnCircuitOpen;
 
   if (Object.keys(updateData).length === 0) {
-    logger.error('No updates specified. Use --name, --source, --destination, --priority, --active, --inactive, or --[no-]hold-on-circuit-open');
+    logger.error('No updates specified. Use --name, --source, --destination, --priority, --active, --inactive, --sample-rate, or --[no-]hold-on-circuit-open');
     return;
   }
 
@@ -609,7 +719,7 @@ export async function routesUpdateCommand(
 
   if (result.error) {
     spinner.fail('Failed to update route');
-    logger.error(result.error);
+    logger.error(shadowErrorMessage(result));
     return;
   }
 
@@ -765,5 +875,121 @@ export async function routesCircuitConfigCommand(
 
   if (options.json || options.xml || options.yaml) {
     console.log(formatOutput(result.data, options.xml, options.yaml));
+  }
+}
+
+/** Most entries `shadow-log --all` fetches; past it, the next cursor is printed to carry on. */
+export const SHADOW_LOG_ALL_CAP = 1000;
+/** The table's Detail column (response excerpt or error) is cut to this many characters. */
+const SHADOW_DETAIL_WIDTH = 40;
+
+function shadowLogTime(createdAt: string | null | undefined): string {
+  if (!createdAt) return '-';
+  const t = new Date(createdAt);
+  return Number.isNaN(t.getTime()) ? sanitizeTerminalText(createdAt) : t.toLocaleString();
+}
+
+/**
+ * A shadow route's log (GET /routes/:id/shadow-deliveries): one entry per sampled event, newest
+ * first. Shadow copies never create deliveries, so this is the only place their outcomes show.
+ * Receiver output (responseExcerpt) and error text are untrusted, so the table prints them
+ * terminal-safe; --json passes them through as JSON strings.
+ */
+export async function routesShadowLogCommand(
+  routeId: string,
+  options: { limit?: string; cursor?: string; all?: boolean; json?: boolean; xml?: boolean; yaml?: boolean }
+): Promise<void> {
+  requireAuth();
+
+  if (options.all && options.limit !== undefined) {
+    logger.error(`--all fetches pages of ${api.SHADOW_DELIVERIES_MAX_LIMIT} until the log ends (at most ${SHADOW_LOG_ALL_CAP.toLocaleString('en-US')} entries); use it without --limit`);
+    process.exitCode = 1;
+    return;
+  }
+  let limit: number | undefined;
+  if (options.limit !== undefined) {
+    const n = /^\d+$/.test(options.limit) ? Number(options.limit) : NaN;
+    if (!(n >= 1 && n <= api.SHADOW_DELIVERIES_MAX_LIMIT)) {
+      logger.error(`--limit must be a whole number from 1 to ${api.SHADOW_DELIVERIES_MAX_LIMIT}`);
+      process.exitCode = 1;
+      return;
+    }
+    limit = n;
+  }
+
+  const spinner = logger.spinner('Fetching shadow log...');
+  const entries: api.ShadowDelivery[] = [];
+  let cursor = options.cursor || undefined;
+  let nextCursor: string | null = null;
+  let capped = false;
+  for (;;) {
+    const result = await api.getRouteShadowDeliveries(routeId, {
+      limit: options.all ? api.SHADOW_DELIVERIES_MAX_LIMIT : limit,
+      cursor,
+    });
+    if (result.error) {
+      spinner.fail('Failed to fetch the shadow log');
+      logger.error(shadowErrorMessage(result));
+      process.exitCode = 1;
+      return;
+    }
+    const page = result.data?.shadowDeliveries ?? [];
+    entries.push(...page);
+    nextCursor = result.data?.nextCursor ?? null;
+    // A page that adds nothing, or hands back the cursor it was given, would loop forever.
+    if (!options.all || !nextCursor || page.length === 0 || nextCursor === cursor) break;
+    if (entries.length >= SHADOW_LOG_ALL_CAP) { capped = true; break; }
+    cursor = nextCursor;
+  }
+  spinner.stop();
+
+  if (options.json || options.xml || options.yaml) {
+    console.log(formatOutput({ shadowDeliveries: entries, nextCursor }, options.xml, options.yaml));
+    return;
+  }
+
+  if (entries.length === 0) {
+    if (options.cursor) {
+      logger.info('No more shadow log entries');
+      return;
+    }
+    // Only a shadow route has a log, so an empty one on a live route says nothing about its traffic.
+    const route = await api.getRoute(routeId);
+    if (route.data?.route?.mode === 'live') {
+      logger.info('No shadow log: this is a live route');
+      logger.dim(`Only a route to a shadow destination has a shadow log. This route's deliveries: hookbase inbound deliveries list --route ${route.data.route.id}`);
+    } else {
+      logger.info('No shadow log entries yet');
+      logger.dim('An entry appears for each matching event the route samples.');
+    }
+    return;
+  }
+
+  let truncated = false;
+  logger.table(
+    ['Time', 'Event', 'Status', 'Reason', 'HTTP', 'Latency', 'Scrubbed', 'Detail'],
+    entries.map((e) => {
+      const detail = sanitizeTerminalText(e.responseExcerpt || e.error);
+      const shown = truncateText(detail, SHADOW_DETAIL_WIDTH);
+      if (shown !== detail) truncated = true;
+      return [
+        shadowLogTime(e.createdAt),
+        sanitizeTerminalText(e.eventId) || '-',
+        formatShadowStatus(e.status),
+        shadowReasonText(e.reason, e.status),
+        e.statusCode === null || e.statusCode === undefined ? '-' : String(e.statusCode),
+        e.latencyMs === null || e.latencyMs === undefined ? '-' : `${e.latencyMs}ms`,
+        e.scrubbedValues === null || e.scrubbedValues === undefined ? '-' : String(e.scrubbedValues),
+        shown || '-',
+      ];
+    })
+  );
+
+  logger.dim(`${entries.length} ${entries.length === 1 ? 'entry' : 'entries'}, newest first.${truncated ? ' Full responses and errors: --json' : ''}`);
+  if (nextCursor) {
+    const safeCursor = sanitizeTerminalText(nextCursor);
+    logger.dim(capped
+      ? `Stopped at ${SHADOW_LOG_ALL_CAP.toLocaleString('en-US')} entries. More available: add --cursor ${safeCursor}`
+      : `More available: add --cursor ${safeCursor}`);
   }
 }
