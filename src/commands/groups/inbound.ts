@@ -41,6 +41,7 @@ import {
   routesCircuitStatusCommand,
   routesResetCircuitCommand,
   routesCircuitConfigCommand,
+  routesShadowLogCommand,
 } from '../routes.js';
 import {
   eventsListCommand,
@@ -359,6 +360,7 @@ export function registerDestinationsCommands(parent: Command): Command {
     .option('--field-mapping <json>', 'JSON array of field mappings for warehouse/queue types')
     .option('--static-ip', 'Enable static IP delivery (Pro+)')
     .option('--no-static-ip', 'Disable static IP delivery')
+    .option('--shadow', 'Make a shadow destination: its routes send it sampled, scrubbed copies instead of deliveries (HTTP only, no static IP; Pro+; can\'t be changed later)')
     .option('-y, --yes', 'Skip confirmation')
     .option('--json', 'Output as JSON')
     .option('--xml', 'Output as XML')
@@ -470,6 +472,7 @@ export function registerRoutesCommands(parent: Command): Command {
     .option('--notify-channel <idOrSlug>', 'Notification channel to link on failure (repeatable) (paid plans)', (v: string, prev: string[] = []) => prev.concat(v), [])
     .option('--hold-on-circuit-open', 'While the circuit is open, hold deliveries until it recovers (the default)')
     .option('--no-hold-on-circuit-open', 'While the circuit is open, dead-letter deliveries instead of holding them')
+    .option('--sample-rate <rate>', 'Shadow routes: share of matching events to copy, as a fraction (0.05) or a percentage (5%); 0.0001-1, default 1 (100%)')
     .option('-y, --yes', 'Skip confirmation')
     .option('--json', 'Output as JSON')
     .option('--xml', 'Output as XML')
@@ -496,6 +499,7 @@ export function registerRoutesCommands(parent: Command): Command {
     .option('--inactive', 'Set route as inactive')
     .option('--hold-on-circuit-open', 'While the circuit is open, hold deliveries until it recovers')
     .option('--no-hold-on-circuit-open', 'While the circuit is open, dead-letter deliveries (deliveries already held are released, then dead-lettered if the circuit is still open)')
+    .option('--sample-rate <rate>', 'Shadow routes: share of matching events to copy, as a fraction (0.05) or a percentage (5%)')
     .option('--json', 'Output as JSON')
     .option('--xml', 'Output as XML')
     .option('--yaml', 'Output as YAML')
@@ -537,6 +541,18 @@ export function registerRoutesCommands(parent: Command): Command {
     .option('--xml', 'Output as XML')
     .option('--yaml', 'Output as YAML')
     .action(routesCircuitConfigCommand);
+
+  routes
+    .command('shadow-log <routeId>')
+    .alias('shadow-deliveries')
+    .description('Show a shadow route\'s log: one entry per sampled event, newest first (shadow copies create no deliveries)')
+    .option('-l, --limit <number>', 'Entries per page, 1-100 (default 50)')
+    .option('--cursor <cursor>', 'Start after this point (the cursor a previous page printed)')
+    .option('--all', 'Follow the cursor through the whole log, up to 1,000 entries')
+    .option('--json', 'Output as JSON (includes nextCursor)')
+    .option('--xml', 'Output as XML')
+    .option('--yaml', 'Output as YAML')
+    .action(routesShadowLogCommand);
 
   return routes;
 }

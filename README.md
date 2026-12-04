@@ -46,6 +46,7 @@ hookbase dashboard
 - **Interactive Dashboard** - Visual TUI with keyboard navigation
 - **Live Event Streaming** - Watch webhook events and deliveries in real-time (SSE)
 - **Delivery Management** - View, debug, and replay failed deliveries
+- **Shadow Traffic** - Send a sampled, scrubbed share of real events to a staging or new endpoint, without touching live deliveries
 - **Connected Sources** - Connect a source to Stripe, GitHub or Paddle: Hookbase registers the webhook and recovers events the provider failed to deliver
 - **Outbound Webhooks** - Manage applications, endpoints, messages, and the Dead Letter Queue
 - **Cron Jobs** - Schedule and monitor recurring webhook triggers
@@ -118,6 +119,34 @@ hookbase inbound routes create                # Create a route
 hookbase inbound routes update <id> --no-hold-on-circuit-open   # dead-letter instead of holding
 hookbase inbound routes circuit-status <id>   # Circuit breaker status (Pro+)
 ```
+
+### Inbound: Shadow Traffic (Pro+)
+
+A shadow destination receives sampled, scrubbed copies of the events its routes match, alongside
+your live deliveries and without affecting them. Its routes are shadow routes: their outcomes go to
+the route's shadow log, not to deliveries, and they have no failover, circuit breaker or failure
+notifications. A destination's purpose is set when it's created and can't change.
+
+```bash
+# A shadow destination: HTTP only, no static IP. The URL can be your own receiver or one of your tunnels.
+hookbase inbound destinations create -n staging -u https://staging.example.com/webhooks --shadow -y
+
+# Copy 5% of the source's matching events to it (a fraction works too: --sample-rate 0.05).
+# 0.0001 to 1, or 0.01% to 100%; the default is 100%. A bare 5 is refused: write 5%.
+hookbase inbound routes create -n stripe-shadow -s stripe -d staging --sample-rate 5%
+hookbase inbound routes update <id> --sample-rate 25%    # change the share
+hookbase inbound routes update <id> --inactive           # pause copies
+
+hookbase inbound routes list                             # Mode column: Live, or Shadow · 5%
+hookbase inbound routes shadow-log <id>                  # one entry per sampled event, newest first
+hookbase inbound routes shadow-log <id> --limit 100 --cursor <nextCursor>
+hookbase inbound routes shadow-log <id> --all --json     # follow the cursor (up to 1,000 entries)
+```
+
+The shadow log shows each copy's status (delivered, failed, skipped, sending, unknown), the reason in
+plain words, the HTTP status, latency, how many values were scrubbed, and the start of the
+receiver's response (control characters removed). `--json` keeps the full entries and `nextCursor`.
+Alias: `shadow-deliveries`.
 
 ### Inbound: Connected Sources (Stripe, GitHub, Paddle)
 ```bash

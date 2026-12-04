@@ -235,6 +235,8 @@ export function replayErrorMessage(result: { error?: string; code?: string; stat
       return `${(result.error ?? '').replace(/^headersOverride/, '--header')}. Hookbase sets that header itself.`;
     case 'HEADERS_OVERRIDE_TOO_LARGE':
       return 'At most 50 --header values are allowed.';
+    case 'SHADOW_DESTINATION_NOT_ALLOWED':
+      return `${destination ? `Destination "${destination}" is` : 'That is'} a shadow destination, and replays can't target one: it only receives sampled, scrubbed copies. Choose a live destination for --destination.`;
   }
   // A 404 can be the delivery or its event ("Event not found"): say what the API said.
   if (result.status === 404) return result.error ?? 'Not found';
