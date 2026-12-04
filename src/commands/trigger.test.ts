@@ -189,3 +189,34 @@ describe('trigger --event without --provider', () => {
     expect(api.triggerSource.mock.calls[0][1]).not.toHaveProperty('customHeaders');
   });
 });
+
+describe('trigger: why a send went out unsigned', () => {
+  it('names the header a header-auth source needs, whatever its provider', async () => {
+    api.getSources.mockResolvedValue({ data: { sources: [{ ...SOURCE, provider: null, verificationMethod: 'header', verificationHeader: 'x-webhook-token' }] } });
+    await triggerCommand({ source: 'orders', payload });
+    expect(out.join('\n')).toContain('Sent without x-webhook-token: <token>');
+    expect(out.join('\n')).toContain('rotate-secret orders');
+  });
+
+  it('passes the API signing error through for a header-auth source', async () => {
+    api.getSources.mockResolvedValue({ data: { sources: [{ ...SOURCE, provider: 'stripe', verificationMethod: 'bearer' }] } });
+    api.triggerSource.mockResolvedValue({ data: { ...OK.data, signingError: 'Failed to read the source credential' } });
+    await triggerCommand({ source: 'orders', payload });
+    expect(out.join('\n')).toContain('Sent without Authorization: Bearer <token>: Failed to read the source credential');
+  });
+
+  it("offers both ways for an 'either' provider with no secret", async () => {
+    const catalogMod = await import('../lib/providerCatalog.js');
+    vi.mocked(catalogMod.lookupProviderSecretInfo).mockResolvedValueOnce({ providerName: 'Tally', secretSource: 'either' });
+    api.getSources.mockResolvedValue({ data: { sources: [{ ...SOURCE, provider: 'tally' }] } });
+    await triggerCommand({ source: 'orders', payload });
+    expect(out.join('\n')).toContain('Paste the one Tally issued');
+    expect(out.join('\n')).toContain('rotate-secret orders');
+  });
+
+  it('says nothing for a source with no provider and no header auth', async () => {
+    await triggerCommand({ source: 'orders', payload });
+    expect(out.join('\n')).not.toContain('Sent unsigned');
+    expect(out.join('\n')).not.toContain('Sent without');
+  });
+});

@@ -67,6 +67,11 @@ describe('buildProviderChoices', () => {
   it('carries secretSource from the list item', () => {
     expect(buildProviderChoices(catalog).find((c) => c.value === 'github')!.secretSource).toBe('operator');
   });
+
+  it('carries secretSource either', () => {
+    const choices = buildProviderChoices([...catalog, entry('tally', 'Tally', 'tally', 'either')]);
+    expect(choices.find((c) => c.value === 'tally')!.secretSource).toBe('either');
+  });
 });
 
 describe('loadProviderChoices', () => {
@@ -115,6 +120,7 @@ describe('planSecret', () => {
     ['provider', 'prompt'],
     ['public_key', 'prompt_public_key'],
     ['operator', 'generated'],
+    ['either', 'paste_or_generate'],
     ['built_in', 'skip'],
     ['none', 'skip'],
   ] as const)('%s -> %s', (secretSource, action) => {
@@ -140,6 +146,10 @@ describe('rotateRefusal', () => {
   it('allows operator secrets and unknown providers', () => {
     expect(rotateRefusal('github', { secretSource: 'operator' })).toBeNull();
     expect(rotateRefusal('grafana-hmac', undefined)).toBeNull();
+  });
+
+  it('allows either: Hookbase can generate one, as the API does for operator', () => {
+    expect(rotateRefusal('tally', { secretSource: 'either', providerName: 'Tally' })).toBeNull();
   });
 
   it.each(['provider', 'public_key', 'built_in'] as const)('refuses %s, saying the API would 400', (secretSource) => {
