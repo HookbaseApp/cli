@@ -1,4 +1,4 @@
-/** Exit codes shared by `hookbase test run` and `hookbase fixtures pull`. */
+/** Exit codes shared by `hookbase test run`, `hookbase fixtures pull` and `hookbase skills`. */
 export const EXIT_OK = 0;
 /** A fixture failed its expectations or couldn't be sent. */
 export const EXIT_FAILED = 1;

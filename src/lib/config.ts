@@ -2,6 +2,7 @@ import Conf from 'conf';
 
 interface ConfigSchema {
   apiUrl: string;
+  siteUrl: string;
   authToken: string | null;
   refreshToken: string | null;
   userId: string | null;
@@ -19,10 +20,14 @@ interface ConfigSchema {
   sessionUserDisplayName: string | null;
 }
 
+/** The public site: docs, and the agent skills `hookbase skills` installs. */
+export const DEFAULT_SITE_URL = 'https://www.hookbase.app';
+
 const config = new Conf<ConfigSchema>({
   projectName: 'hookbase-cli',
   defaults: {
     apiUrl: 'https://api.hookbase.app',
+    siteUrl: DEFAULT_SITE_URL,
     authToken: null,
     refreshToken: null,
     userId: null,
@@ -41,6 +46,7 @@ const config = new Conf<ConfigSchema>({
 // Environment variable overrides
 // HOOKBASE_API_KEY - API key for authentication
 // HOOKBASE_API_URL - Custom API URL
+// HOOKBASE_SITE_URL - Custom site URL (agent skills for `hookbase skills`)
 // HOOKBASE_ORG_ID - Organization ID override
 // HOOKBASE_DEBUG - Enable debug mode
 
@@ -50,6 +56,10 @@ export function getApiUrl(): string {
 
 export function setApiUrl(url: string): void {
   config.set('apiUrl', url);
+}
+
+export function getSiteUrl(): string {
+  return process.env.HOOKBASE_SITE_URL || config.get('siteUrl');
 }
 
 export function getAuthToken(): string | null {
@@ -213,6 +223,7 @@ export function getCurrentApiKeyPrefix(): string | null {
 export function getAllConfig(): ConfigSchema {
   return {
     apiUrl: getApiUrl(),
+    siteUrl: getSiteUrl(),
     authToken: getAuthToken() ? '***' : null,
     refreshToken: config.get('refreshToken') ? '***' : null,
     userId: config.get('userId'),
