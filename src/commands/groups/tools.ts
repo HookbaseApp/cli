@@ -244,7 +244,7 @@ export function registerCronCommands(parent: Command): Command {
 export function addTunnelStartOptions(cmd: Command): Command {
   return cmd
     .option('-n, --name <name>', 'Tunnel name')
-    .option('-s, --subdomain <subdomain>', 'Custom subdomain (Pro plan)')
+    .option('-s, --subdomain <subdomain>', 'Custom subdomain (default: random)')
     .option('--filter-source <slug>', 'Only forward events from this source slug (repeatable)', (v: string, prev: string[] = []) => prev.concat(v), [])
     .option('--filter-event <pattern>', 'Only forward events matching this glob (repeatable). Provider handshakes (Slack url_verification, Zoom, Okta, SNS) are answered by Hookbase ingest, not the tunnel — point the vendor at the source ingest URL, not the tunnel URL', (v: string, prev: string[] = []) => prev.concat(v), [])
     .option('--filter-expr <jsonata>', 'Only forward events where this JSONata expression is truthy (provider handshakes sent to a source ingest URL are answered by Hookbase ingest and never reach it)')
@@ -316,7 +316,7 @@ export function registerTunnelsCommands(parent: Command): Command {
     .command('create')
     .description('Create a new tunnel (without connecting)')
     .option('-n, --name <name>', 'Tunnel name')
-    .option('-s, --subdomain <subdomain>', 'Custom subdomain (Pro plan)')
+    .option('-s, --subdomain <subdomain>', 'Custom subdomain (default: random)')
     .option('-y, --yes', 'Skip confirmation')
     .option('--json', 'Output as JSON')
     .option('--xml', 'Output as XML')
@@ -378,7 +378,7 @@ export function registerTunnelsCommands(parent: Command): Command {
     .command('proxy <port>')
     .description('Start a bidirectional outbound proxy through Hookbase')
     .option('-n, --name <name>', 'Tunnel name')
-    .option('-s, --subdomain <subdomain>', 'Custom subdomain (Pro plan)')
+    .option('-s, --subdomain <subdomain>', 'Custom subdomain (default: random)')
     .option('--hosts <hosts>', 'Comma-separated allowed target hostnames (required)')
     .option('--json', 'Output as JSON')
     .option('--xml', 'Output as XML')
