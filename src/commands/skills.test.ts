@@ -40,11 +40,12 @@ function entry(name: string, content: string, over: Record<string, unknown> = {}
   return { name, type: 'skill-md', description: `About ${name}`, url: `${PROD}/skills/${name}/SKILL.md`, digest: digest(content), ...over };
 }
 
-const pages = new Map<string, () => Response | Promise<Response>>();
-const fetchMock = vi.fn(async (input: string | URL) => {
+const pages = new Map<string, (init: RequestInit) => Response | Promise<Response>>();
+const fetchMock = vi.fn(async (input: string | URL, init: RequestInit) => {
   const page = pages.get(String(input));
-  return page ? page() : new Response('Not found', { status: 404 });
+  return page ? page(init) : new Response('Not found', { status: 404 });
 });
+const redirect = (location: string, status = 302) => () => new Response(null, { status, headers: { location } });
 
 function serve(origin: string, skills: unknown[], files: Record<string, string | Buffer> = {}) {
   pages.set(`${origin}${INDEX}`, () => new Response(JSON.stringify({ $schema: 'https://schemas.agentskills.io/discovery/0.2.0/schema.json', skills }), {
@@ -382,7 +383,7 @@ describe('skills install', () => {
       fs.symlinkSync(outside, skillPath('webhook-relay-setup'));
       let r = await cli('install', 'webhook-relay-setup', '--force');
       expect(r.code).toBe(2);
-      expect(r.log).toContain('is not a directory (a symlink?)');
+      expect(r.log).toContain(`${path.join('.claude', 'skills', 'webhook-relay-setup')} is a symlink; skills aren't written through it`);
       expect(fs.readdirSync(outside)).toEqual([]);
 
       fs.writeFileSync(path.join(outside, 'target.md'), 'keep me');
@@ -390,7 +391,7 @@ describe('skills install', () => {
       fs.symlinkSync(path.join(outside, 'target.md'), skillPath('triage-failed-delivery', 'SKILL.md'));
       r = await cli('install', 'triage-failed-delivery', '--force');
       expect(r.code).toBe(2);
-      expect(r.log).toContain('is not a regular file (a symlink?)');
+      expect(r.log).toContain('SKILL.md is a symlink; not writing through it');
       expect(fs.readFileSync(path.join(outside, 'target.md'), 'utf8')).toBe('keep me');
     } finally {
       fs.rmSync(outside, { recursive: true, force: true });
@@ -482,5 +483,218 @@ describe('skill URLs', () => {
     const r = await cli('install', 'webhook-relay-setup');
     expect(r.code).toBe(3);
     expect(r.log).toContain('refusing to fetch http://www.hookbase.app/');
+  });
+});
+
+describe('redirects', () => {
+  it('follows a same-origin redirect by hand, with redirect: manual', async () => {
+    serve(PROD, [entry('webhook-relay-setup', RELAY)], { '/v2/skills/webhook-relay-setup/SKILL.md': RELAY });
+    pages.set(`${PROD}/skills/webhook-relay-setup/SKILL.md`, redirect('/v2/skills/webhook-relay-setup/SKILL.md', 301));
+    const r = await cli('install', 'webhook-relay-setup');
+    expect(r.code).toBe(0);
+    expect(fs.readFileSync(skillPath('webhook-relay-setup', 'SKILL.md'), 'utf8')).toBe(RELAY);
+    expect(fetchedUrls()).toEqual([`${PROD}${INDEX}`, `${PROD}/skills/webhook-relay-setup/SKILL.md`, `${PROD}/v2/skills/webhook-relay-setup/SKILL.md`]);
+    expect(fetchMock.mock.calls.every((c) => (c[1] as RequestInit).redirect === 'manual')).toBe(true);
+  });
+
+  it('refuses a redirect to another host, for a skill or for the index', async () => {
+    serve(PROD, [entry('webhook-relay-setup', RELAY)]);
+    pages.set(`${PROD}/skills/webhook-relay-setup/SKILL.md`, redirect('https://evil.example/SKILL.md'));
+    let r = await cli('install', 'webhook-relay-setup');
+    expect(r.code).toBe(3);
+    expect(r.log).toContain('Refusing to follow https://www.hookbase.app/skills/webhook-relay-setup/SKILL.md to https://evil.example/SKILL.md');
+    expect(fetchedUrls().some((u) => u.includes('evil.example'))).toBe(false);
+    expect(fs.existsSync(path.join(tmp, '.claude'))).toBe(false);
+
+    pages.set(`${PROD}${INDEX}`, redirect('http://www.hookbase.app/.well-known/agent-skills/index.json'));
+    r = await cli('list', '--json');
+    expect(r.code).toBe(3);
+    expect(r.stderr).toContain('Refusing to follow');
+  });
+
+  it('refuses a response whose final URL is on another origin', async () => {
+    serve(PROD, [entry('webhook-relay-setup', RELAY)]);
+    pages.set(`${PROD}/skills/webhook-relay-setup/SKILL.md`, () => {
+      const res = new Response(RELAY);
+      Object.defineProperty(res, 'url', { value: 'https://evil.example/SKILL.md' });
+      return res;
+    });
+    const r = await cli('show', 'webhook-relay-setup');
+    expect(r.code).toBe(3);
+    expect(r.stdout).toBe('');
+    expect(r.stderr).toContain('was answered from https://evil.example/SKILL.md');
+  });
+
+  it('stops after 3 redirects', async () => {
+    serve(PROD, [entry('webhook-relay-setup', RELAY)]);
+    for (let i = 0; i < 5; i++) pages.set(`${PROD}/r${i}`, redirect(`/r${i + 1}`));
+    pages.set(`${PROD}/skills/webhook-relay-setup/SKILL.md`, redirect('/r0'));
+    const r = await cli('install', 'webhook-relay-setup');
+    expect(r.code).toBe(3);
+    expect(r.log).toContain('redirected more than 3 times');
+    expect(fetchMock).toHaveBeenCalledTimes(5);
+  });
+
+  it('with HOOKBASE_SITE_URL set, a redirect to production stays on the override', async () => {
+    const local = 'http://127.0.0.1:8787';
+    state.siteUrl = local;
+    serve(local, [entry('webhook-relay-setup', RELAY)], { '/v2/SKILL.md': RELAY });
+    pages.set(`${local}/skills/webhook-relay-setup/SKILL.md`, redirect(`${PROD}/v2/SKILL.md`));
+    const r = await cli('install', 'webhook-relay-setup');
+    expect(r.code).toBe(0);
+    expect(fetchedUrls().some((u) => u.includes('hookbase.app'))).toBe(false);
+  });
+});
+
+describe('symlinks and file-system errors', () => {
+  it.each([['.claude', []], ['.agents', ['--agents']]])('refuses a symlinked %s for the default directory', async (link, flags) => {
+    publishDefault();
+    const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'hb-skills-outside-'));
+    try {
+      fs.symlinkSync(outside, path.join(tmp, link));
+      const r = await cli('install', '--all', ...flags);
+      expect(r.code).toBe(2);
+      expect(r.log).toContain(`${link} is a symlink; skills aren't written through it`);
+      expect(fs.readdirSync(outside)).toEqual([]);
+    } finally {
+      fs.rmSync(outside, { recursive: true, force: true });
+    }
+  });
+
+  it('takes an explicit --dir as it resolves, symlinks included', async () => {
+    publishDefault();
+    const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'hb-skills-outside-'));
+    try {
+      fs.symlinkSync(outside, path.join(tmp, 'shared'));
+      const r = await cli('install', 'webhook-relay-setup', '--dir', 'shared/skills');
+      expect(r.code).toBe(0);
+      expect(fs.readFileSync(path.join(outside, 'skills', 'webhook-relay-setup', 'SKILL.md'), 'utf8')).toBe(RELAY);
+    } finally {
+      fs.rmSync(outside, { recursive: true, force: true });
+    }
+  });
+
+  it('exits 2 with one line when .claude is a regular file', async () => {
+    publishDefault();
+    fs.writeFileSync(path.join(tmp, '.claude'), 'not a directory');
+    const r = await cli('install', '--all', '--json');
+    expect(r.code).toBe(2);
+    expect(r.stderr).toBe('.claude is not a directory\n');
+    expect(r.stdout).toBe('');
+  });
+
+  it('maps ENOTDIR under an explicit --dir to exit 2', async () => {
+    publishDefault();
+    fs.writeFileSync(path.join(tmp, 'afile'), 'x');
+    const r = await cli('install', 'webhook-relay-setup', '--dir', 'afile/skills');
+    expect(r.code).toBe(2);
+    expect(r.log).toBe(`${path.join('afile', 'skills')}: part of the path is a file, not a directory (ENOTDIR)`);
+  });
+
+  it.skipIf(process.getuid?.() === 0)('maps EACCES to exit 2', async () => {
+    publishDefault();
+    const locked = path.join(tmp, 'locked');
+    fs.mkdirSync(locked, { mode: 0o555 });
+    try {
+      const r = await cli('install', 'webhook-relay-setup', '--dir', 'locked/skills');
+      expect(r.code).toBe(2);
+      expect(r.log).toContain('(EACCES)');
+    } finally {
+      fs.chmodSync(locked, 0o755);
+    }
+  });
+});
+
+describe('terminal safety', () => {
+  const withTty = async <T>(fn: () => Promise<T>): Promise<T> => {
+    const desc = Object.getOwnPropertyDescriptor(process.stdout, 'isTTY');
+    Object.defineProperty(process.stdout, 'isTTY', { value: true, configurable: true });
+    try {
+      return await fn();
+    } finally {
+      if (desc) Object.defineProperty(process.stdout, 'isTTY', desc);
+      else delete (process.stdout as { isTTY?: boolean }).isTTY;
+    }
+  };
+
+  it('show on a terminal strips carriage returns and bidi controls', async () => {
+    const tricky = 'safe\rEVIL\n‮abc‬ ⁦x⁩ \u009b31m\n';
+    serve(PROD, [entry('tricky', tricky)], { '/skills/tricky/SKILL.md': tricky });
+    const r = await withTty(() => cli('show', 'tricky'));
+    expect(r.stdout).toBe('safeEVIL\nabc x 31m\n');
+  });
+
+  it('--json escapes C1 and bidi controls, and the value round-trips', async () => {
+    const tricky = 'a\u009b31mb \u0085 ‮\n';
+    serve(PROD, [entry('tricky', tricky, { description: 'd\u009bx' })], { '/skills/tricky/SKILL.md': tricky });
+    const r = await withTty(() => cli('show', 'tricky', '--json'));
+    expect(r.stdout).not.toMatch(/[\u0080-\u009f‪-‮]/);
+    expect(r.stdout).toContain('\\u009b');
+    expect(JSON.parse(r.stdout).content).toBe(tricky);
+
+    const list = await cli('list', '--json');
+    expect(list.stdout).not.toMatch(/[\u0080-\u009f]/);
+    expect(JSON.parse(list.stdout)[0].description).toBe('d\u009bx');
+  });
+
+  it.each(['--yaml', '--xml'])('%s leaves no raw C1 controls', async (flag) => {
+    const tricky = 'a\u009b31mb \u0085\n';
+    serve(PROD, [entry('tricky', tricky)], { '/skills/tricky/SKILL.md': tricky });
+    const r = await cli('show', 'tricky', flag);
+    expect(r.code).toBe(0);
+    expect(r.stdout).not.toMatch(/[\u0080-\u009f]/);
+  });
+
+  it('list strips bidi controls from descriptions', async () => {
+    serve(PROD, [entry('webhook-relay-setup', RELAY, { description: 'ok ‮txt.exe' })]);
+    await cli('list');
+    expect(state.tables[0]).toEqual([['webhook-relay-setup', 'ok txt.exe']]);
+  });
+});
+
+describe('download concurrency', () => {
+  const names = ['s-one', 's-two', 's-three', 's-four', 's-five', 's-six'];
+
+  it('runs at most 4 downloads at once', async () => {
+    let inFlight = 0;
+    let peak = 0;
+    serve(PROD, names.map((n) => entry(n, `# ${n}\n`)));
+    for (const n of names) {
+      pages.set(`${PROD}/skills/${n}/SKILL.md`, async () => {
+        inFlight++;
+        peak = Math.max(peak, inFlight);
+        await new Promise((resolve) => setTimeout(resolve, 15));
+        inFlight--;
+        return new Response(`# ${n}\n`);
+      });
+    }
+    const r = await cli('install', '--all', '--json');
+    expect(r.code).toBe(0);
+    expect(peak).toBe(4);
+    expect(JSON.parse(r.stdout).skills.map((s: { name: string }) => s.name)).toEqual(names);
+  });
+
+  it('cancels the other downloads when one fails, and writes nothing', async () => {
+    serve(PROD, names.map((n) => entry(n, `# ${n}\n`)));
+    const aborted: string[] = [];
+    for (const n of names) {
+      pages.set(`${PROD}/skills/${n}/SKILL.md`, (init) => new Promise<Response>((_resolve, reject) => {
+        init.signal!.addEventListener('abort', () => {
+          aborted.push(n);
+          reject(init.signal!.reason);
+        });
+      }));
+    }
+    pages.set(`${PROD}/skills/s-two/SKILL.md`, async () => {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      return new Response('gone', { status: 410 });
+    });
+    const r = await cli('install', '--all');
+    expect(r.code).toBe(3);
+    expect(r.log).toContain('s-two/SKILL.md from https://www.hookbase.app/skills/s-two/SKILL.md returned HTTP 410');
+    expect(aborted.sort()).toEqual(['s-four', 's-one', 's-three']);
+    // s-five and s-six were never started.
+    expect(fetchedUrls().filter((u) => u.includes('/skills/'))).toHaveLength(4);
+    expect(fs.existsSync(path.join(tmp, '.claude'))).toBe(false);
   });
 });

@@ -324,14 +324,19 @@ hookbase skills install --all --force             # Replace SKILL.md files that 
 
 Skills come from the site's [Agent Skills Discovery](https://github.com/cloudflare/agent-skills-discovery-rfc)
 index, `https://www.hookbase.app/.well-known/agent-skills/index.json`. Each SKILL.md is checked against the
-SHA-256 digest in the index before it is shown or written, and only fetched from the site's own origin. `install`
-downloads and checks every skill and every target before writing any: a SKILL.md that differs from the published one
-(your edits, or an older version) is left alone unless you pass `--force`, and nothing is written through a symlink.
-The default directory is `.claude/skills` under the current directory. Set `HOOKBASE_SITE_URL` to install from
-another site, such as a local build.
+SHA-256 digest in the index before it is shown or written. Everything is fetched from the site's own origin,
+redirects included (at most three), four downloads at a time, with a 15-second timeout. `install` downloads and
+checks every skill and every target before writing any: a SKILL.md that differs from the published one (your edits,
+or an older version) is left alone unless you pass `--force`. Files are written to a temporary file and moved into
+place, and if a write fails the error names the skills already written.
 
-Exit codes: `0` done, `2` bad names or flags, or a file in the way, `3` the index or a skill couldn't be fetched or
-didn't match its digest.
+The default directory is `.claude/skills` under the current directory (`.agents/skills` with `--agents`). No part of
+that path below the current directory may be a symlink, so a symlinked `.claude` in a cloned repo is refused. A
+`--dir` path is used as it resolves, symlinks included, but nothing below it is written through a symlink. Set
+`HOOKBASE_SITE_URL` to install from another site, such as a local build.
+
+Exit codes: `0` done, `2` bad names or flags, a file or symlink in the way, or a file-system error (for example
+permission denied or a full disk), `3` the index or a skill couldn't be fetched or didn't match its digest.
 
 ### Interactive Dashboard
 ```bash

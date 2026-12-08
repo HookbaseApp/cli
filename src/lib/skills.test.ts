@@ -1,9 +1,11 @@
-import { describe, it, expect, vi } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import * as fs from 'node:fs';
+import * as os from 'node:os';
 import * as path from 'node:path';
 
 vi.mock('./config.js', () => ({ DEFAULT_SITE_URL: 'https://www.hookbase.app', getSiteUrl: () => 'https://www.hookbase.app' }));
 
-const { isValidSkillName, resolveSkillUrl, sha256Digest, skillFile, skillsIndexUrl } = await import('./skills.js');
+const { installTarget, isValidSkillName, planInstall, resolveSkillUrl, sha256Digest, skillFile, skillsIndexUrl, writeInstall } = await import('./skills.js');
 const { CommandExit } = await import('./testing/exit.js');
 
 const entry = (url: string) => ({ name: 'demo', type: 'skill-md' as const, description: '', url, digest: `sha256:${'0'.repeat(64)}` });
@@ -70,5 +72,73 @@ describe('resolveSkillUrl', () => {
     expect(() => resolveSkillUrl(entry('https://evil.example/SKILL.md'), idx, local)).toThrow(/refusing to fetch/);
     expect(() => resolveSkillUrl(entry('http://localhost:3001/skills/demo/SKILL.md'), idx, local)).toThrow(/refusing to fetch/);
     expect(() => resolveSkillUrl(entry('https://hookbase.app/skills/demo/SKILL.md'), PROD_INDEX, 'https://www.hookbase.app')).toThrow(/refusing to fetch/);
+  });
+});
+
+describe('writeInstall', () => {
+  let tmp: string;
+  const skill = (name: string, text: string) => {
+    const bytes = Buffer.from(text);
+    return { entry: { name, type: 'skill-md' as const, description: '', url: `/skills/${name}/SKILL.md`, digest: sha256Digest(bytes) }, url: '', bytes };
+  };
+  const errorOf = (fn: () => unknown) => {
+    try {
+      fn();
+    } catch (err) {
+      return err as InstanceType<typeof CommandExit>;
+    }
+    throw new Error('expected a throw');
+  };
+  const tmpFiles = (dir: string): string[] =>
+    fs.readdirSync(dir, { recursive: true }).map(String).filter((f) => f.endsWith('.tmp'));
+
+  beforeEach(() => {
+    tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'hb-skills-lib-'));
+  });
+  afterEach(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+  it('writes new files and reports the names, leaving no temp files', () => {
+    const target = installTarget(tmp, {});
+    const plans = planInstall(target, [skill('one', '# one\n'), skill('two', '# two\n')], false);
+    expect(writeInstall(target, plans)).toEqual(['one', 'two']);
+    expect(fs.readFileSync(path.join(tmp, '.claude/skills/two/SKILL.md'), 'utf8')).toBe('# two\n');
+    expect(tmpFiles(tmp)).toEqual([]);
+  });
+
+  it('names the skills already written when a later one fails', () => {
+    const target = installTarget(tmp, {});
+    const plans = planInstall(target, [skill('one', '# one\n'), skill('two', '# two\n'), skill('three', '# three\n')], false);
+    fs.mkdirSync(path.join(tmp, '.claude/skills'), { recursive: true });
+    fs.writeFileSync(path.join(tmp, '.claude/skills/two'), 'in the way');
+    const err = errorOf(() => writeInstall(target, plans));
+    expect(err).toBeInstanceOf(CommandExit);
+    expect(err.code).toBe(2);
+    expect(err.message).toMatch(/^two: /);
+    expect(err.message).toContain(`${path.join('.claude', 'skills', 'two')} is not a directory. Already written: one.`);
+    expect(fs.existsSync(path.join(tmp, '.claude/skills/three'))).toBe(false);
+  });
+
+  it('never replaces a file that appeared after planning, and says nothing was written', () => {
+    const target = installTarget(tmp, { dir: 'skills' });
+    const plans = planInstall(target, [skill('one', '# one\n')], false);
+    fs.mkdirSync(path.join(tmp, 'skills/one'), { recursive: true });
+    fs.writeFileSync(path.join(tmp, 'skills/one/SKILL.md'), 'theirs');
+    const err = errorOf(() => writeInstall(target, plans));
+    expect(err.code).toBe(2);
+    expect(err.message).toContain('appeared while installing; not overwriting it. No SKILL.md was written.');
+    expect(fs.readFileSync(path.join(tmp, 'skills/one/SKILL.md'), 'utf8')).toBe('theirs');
+    expect(tmpFiles(tmp)).toEqual([]);
+  });
+
+  it('replaces a changed file only with force, by rename', () => {
+    const target = installTarget(tmp, { agents: true });
+    fs.mkdirSync(path.join(tmp, '.agents/skills/one'), { recursive: true });
+    fs.writeFileSync(path.join(tmp, '.agents/skills/one/SKILL.md'), 'edited');
+    expect(errorOf(() => planInstall(target, [skill('one', '# one\n')], false)).message).toContain('use --force to overwrite');
+    const plans = planInstall(target, [skill('one', '# one\n')], true);
+    expect(plans.map((p) => p.action)).toEqual(['updated']);
+    writeInstall(target, plans);
+    expect(fs.readFileSync(path.join(tmp, '.agents/skills/one/SKILL.md'), 'utf8')).toBe('# one\n');
+    expect(tmpFiles(tmp)).toEqual([]);
   });
 });

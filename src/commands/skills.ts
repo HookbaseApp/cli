@@ -2,16 +2,16 @@
  * `hookbase skills`: list, show and install the agent skills (SKILL.md files) the Hookbase site
  * publishes, so Claude Code and other coding agents can use them in a project. See lib/skills.ts.
  */
-import * as path from 'node:path';
 import { getSiteUrl } from '../lib/config.js';
 import * as logger from '../lib/logger.js';
 import { formatOutput } from '../lib/output.js';
 import {
-  AGENTS_SKILLS_DIR,
   assertSkillName,
-  DEFAULT_SKILLS_DIR,
   fetchSkill,
   fetchSkillIndex,
+  fetchSkills,
+  fsErrorExit,
+  installTarget,
   planInstall,
   selectSkills,
   shownPath,
@@ -36,24 +36,50 @@ export interface SkillsInstallFlags extends SkillsOutputFlags {
   force?: boolean;
 }
 
-/** Control characters other than tab and line breaks, stripped before SKILL.md text reaches a terminal. */
-const TERMINAL_UNSAFE_TEXT = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/g;
+/**
+ * Stripped before SKILL.md text reaches a terminal: control characters other than tab and newline
+ * (carriage return included, which can overwrite a line), DEL, C1 controls, and the bidi embedding,
+ * override and isolate controls that can make text read differently from what it is.
+ */
+const TERMINAL_UNSAFE_TEXT = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/g;
+/** Bidi controls, removed from list cells on top of terminalSafe(). */
+const BIDI_CONTROLS = /[\u202a-\u202e\u2066-\u2069]/g;
+/**
+ * Raw in JSON.stringify output but unsafe on a terminal: DEL, C1 controls (0x9b can start an escape
+ * sequence) and bidi controls. They can only occur inside JSON strings, so a \uXXXX escape keeps the
+ * value the same. The YAML and XML formatters already escape these.
+ */
+const JSON_TERMINAL_UNSAFE = /[\u007f-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069\u2028\u2029]/g;
 
 function machine(flags: SkillsOutputFlags): boolean {
   return !!(flags.json || flags.xml || flags.yaml);
 }
 
+/** --json/--xml/--yaml output, with nothing that can drive a terminal left raw. */
+function machineOutput(data: unknown, flags: SkillsOutputFlags): string {
+  const out = formatOutput(data, flags.xml, flags.yaml);
+  if (flags.xml || flags.yaml) return out;
+  return out.replace(JSON_TERMINAL_UNSAFE, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`);
+}
+
+function cell(text: string): string {
+  return terminalSafe(text).replace(BIDI_CONTROLS, '');
+}
+
 /**
- * Run a command body; a CommandExit ends it with its message and exit code. With toStderr (machine
- * output, or `show` whose stdout is the file) the message goes to stderr so stdout stays clean.
+ * Run a command body; a CommandExit, or a file-system error (ENOTDIR, EACCES, ENOSPC, ...), ends it
+ * with a one-line message and its exit code. With toStderr (machine output, or `show` whose stdout
+ * is the file) the message goes to stderr so stdout stays clean.
  */
 async function run(toStderr: boolean, body: () => Promise<void>): Promise<void> {
   try {
     await body();
-  } catch (err) {
-    if (!(err instanceof CommandExit)) throw err;
-    if (toStderr) process.stderr.write(`${err.message}\n`);
-    else logger.error(err.message);
+  } catch (caught) {
+    const err = caught instanceof CommandExit ? caught : fsErrorExit(caught);
+    if (!err) throw caught;
+    const message = terminalSafe(err.message);
+    if (toStderr) process.stderr.write(`${message}\n`);
+    else logger.error(message);
     process.exitCode = err.code;
   }
 }
@@ -81,7 +107,7 @@ export async function skillsListCommand(flags: SkillsOutputFlags): Promise<void>
     printWarnings(index, m);
     if (m) {
       const rows = index.skills.map((s) => ({ name: s.name, type: s.type, description: s.description, url: s.url, digest: s.digest }));
-      console.log(formatOutput(rows, flags.xml, flags.yaml));
+      console.log(machineOutput(rows, flags));
       return;
     }
     if (index.skills.length === 0) {
@@ -89,7 +115,7 @@ export async function skillsListCommand(flags: SkillsOutputFlags): Promise<void>
       return;
     }
     logger.log('');
-    logger.table(['Name', 'Description'], index.skills.map((s) => [terminalSafe(s.name), terminalSafe(s.description)]));
+    logger.table(['Name', 'Description'], index.skills.map((s) => [cell(s.name), cell(s.description)]));
     logger.log('');
     logger.dim('Install with "hookbase skills install <name>" or "hookbase skills install --all"');
   });
@@ -106,7 +132,7 @@ export async function skillsShowCommand(name: string, flags: SkillsOutputFlags):
     const skill = await fetchSkill(entry, index.indexUrl, base);
     const text = skill.bytes.toString('utf8');
     if (m) {
-      console.log(formatOutput({ name: entry.name, url: skill.url, digest: entry.digest, content: text }, flags.xml, flags.yaml));
+      console.log(machineOutput({ name: entry.name, url: skill.url, digest: entry.digest, content: text }, flags));
       return;
     }
     if (process.stdout.isTTY) {
@@ -136,7 +162,7 @@ export async function skillsInstallCommand(names: string[], flags: SkillsInstall
     }
     const wanted = [...new Set(names)];
     wanted.forEach(assertSkillName);
-    const root = path.resolve(process.cwd(), flags.dir ?? (flags.agents ? AGENTS_SKILLS_DIR : DEFAULT_SKILLS_DIR));
+    const target = installTarget(process.cwd(), { dir: flags.dir, agents: flags.agents });
 
     const base = getSiteUrl();
     const index = await loadIndex(base, m);
@@ -148,26 +174,26 @@ export async function skillsInstallCommand(names: string[], flags: SkillsInstall
     const spin = m ? null : logger.spinner(`Downloading ${entries.length} skill${entries.length === 1 ? '' : 's'}…`);
     let fetched: FetchedSkill[];
     try {
-      fetched = await Promise.all(entries.map((e) => fetchSkill(e, index.indexUrl, base)));
+      fetched = await fetchSkills(entries, index.indexUrl, base);
     } finally {
       spin?.stop();
     }
-    const plans = planInstall(root, fetched, !!flags.force);
-    writeInstall(root, plans);
+    const plans = planInstall(target, fetched, !!flags.force);
+    writeInstall(target, plans);
 
     if (m) {
-      console.log(formatOutput({
+      console.log(machineOutput({
         source: index.indexUrl,
-        dir: root,
+        dir: target.root,
         skills: plans.map((p) => ({ name: p.name, file: p.file, action: p.action, digest: p.digest })),
-      }, flags.xml, flags.yaml));
+      }, flags));
       return;
     }
     const width = Math.max(...plans.map((p) => p.action.length));
     for (const p of plans) logger.log(`  ${ACTION_LABEL[p.action](p.action.padEnd(width))}  ${shownPath(p.file)}`);
     const written = plans.filter((p) => p.action !== 'unchanged').length;
     logger.log('');
-    if (written > 0) logger.success(`Wrote ${written} skill${written === 1 ? '' : 's'} to ${shownPath(root)}`);
-    else logger.info(`The skills in ${shownPath(root)} are already up to date`);
+    if (written > 0) logger.success(`Wrote ${written} skill${written === 1 ? '' : 's'} to ${shownPath(target.root)}`);
+    else logger.info(`The skills in ${shownPath(target.root)} are already up to date`);
   });
 }

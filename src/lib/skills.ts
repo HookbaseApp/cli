@@ -19,6 +19,10 @@ const pkg = require('../../package.json') as { version: string };
 
 export const INDEX_PATH = '/.well-known/agent-skills/index.json';
 export const FETCH_TIMEOUT_MS = 15_000;
+/** Redirects followed per request, each checked against the allowed origin. */
+export const MAX_REDIRECTS = 3;
+/** SKILL.md downloads in flight at once. */
+export const MAX_PARALLEL_DOWNLOADS = 4;
 export const MAX_INDEX_BYTES = 1024 * 1024;
 export const MAX_SKILL_BYTES = 1024 * 1024;
 /** Project skills directory Claude Code reads. */
@@ -30,6 +34,7 @@ const PRODUCTION_ORIGIN = new URL(DEFAULT_SITE_URL).origin;
 /** RFC name rule: 1-64 of a-z, 0-9 and single hyphens, not at either end. */
 const NAME_RE = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 const DIGEST_RE = /^sha256:[0-9a-f]{64}$/;
+const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 
 export interface SkillEntry {
   name: string;
@@ -103,9 +108,8 @@ export function skillsIndexUrl(base: string): string {
 }
 
 function fetchErrorText(err: unknown): string {
-  if (err instanceof Error && (err.name === 'TimeoutError' || err.name === 'AbortError')) {
-    return `timed out after ${FETCH_TIMEOUT_MS / 1000} s`;
-  }
+  if (err instanceof Error && err.name === 'TimeoutError') return `timed out after ${FETCH_TIMEOUT_MS / 1000} s`;
+  if (err instanceof Error && err.name === 'AbortError') return 'cancelled';
   const cause = err instanceof Error ? (err.cause as { code?: string; message?: string } | undefined) : undefined;
   return cause?.code || cause?.message || (err instanceof Error ? err.message : String(err));
 }
@@ -129,29 +133,83 @@ async function readCapped(res: Response, maxBytes: number): Promise<Buffer | nul
   return Buffer.concat(chunks);
 }
 
-async function fetchBytes(url: string, what: string, maxBytes: number, accept: string): Promise<Buffer> {
-  const tooLarge = () => new CommandExit(EXIT_API, `Not using ${what} from ${url}: it is larger than ${maxBytes / 1024} KiB`);
+/**
+ * The site-origin rule for every URL fetched: production URLs move onto an overridden site (the
+ * site's index lists absolute www.hookbase.app URLs even when served by staging or a local build,
+ * so an override never reaches production), and then only the configured site's origin is allowed.
+ * Null when the URL is on another origin.
+ */
+function allowedUrl(u: URL, site: URL): URL | null {
+  let out = u;
+  if (out.origin === PRODUCTION_ORIGIN && site.origin !== PRODUCTION_ORIGIN) out = new URL(out.pathname + out.search, site);
+  if (out.origin !== site.origin) return null;
+  out = new URL(out.href);
+  out.hash = '';
+  return out;
+}
+
+/**
+ * GET a URL on the site's origin and read at most maxBytes. Redirects are followed by hand (at
+ * most MAX_REDIRECTS), each target checked against the same origin rule, so a redirect can't take
+ * a fetch to another host. Times out after FETCH_TIMEOUT_MS; `signal` cancels it early.
+ */
+async function fetchBytes(
+  url: string,
+  what: string,
+  o: { site: URL; maxBytes: number; accept: string; signal?: AbortSignal },
+): Promise<Buffer> {
+  const tooLarge = (at: string) => new CommandExit(EXIT_API, `Not using ${what} from ${at}: it is larger than ${o.maxBytes / 1024} KiB`);
+  const timeout = AbortSignal.timeout(FETCH_TIMEOUT_MS);
+  const signal = o.signal ? AbortSignal.any([timeout, o.signal]) : timeout;
+  let current = url;
   try {
-    const res = await fetch(url, {
-      headers: { accept, 'user-agent': `hookbase-cli/${pkg.version}` },
-      redirect: 'follow',
-      signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
-    });
-    if (!res.ok) {
-      await res.body?.cancel().catch(() => {});
-      throw new CommandExit(EXIT_API, `Fetching ${what} from ${url} returned HTTP ${res.status}`);
+    for (let hops = 0; ; hops++) {
+      if (new URL(current).origin !== o.site.origin) {
+        throw new CommandExit(EXIT_API, `Refusing to fetch ${current} for ${what}; skills are only fetched from ${o.site.origin}`);
+      }
+      const res = await fetch(current, {
+        headers: { accept: o.accept, 'user-agent': `hookbase-cli/${pkg.version}` },
+        redirect: 'manual',
+        signal,
+      });
+      if (res.url && new URL(res.url).origin !== o.site.origin) {
+        await res.body?.cancel().catch(() => {});
+        throw new CommandExit(EXIT_API, `Refusing ${what}: ${current} was answered from ${res.url}; skills are only fetched from ${o.site.origin}`);
+      }
+      if (REDIRECT_STATUSES.has(res.status)) {
+        await res.body?.cancel().catch(() => {});
+        const location = res.headers.get('location');
+        if (!location) throw new CommandExit(EXIT_API, `Fetching ${what} from ${current} returned HTTP ${res.status} without a Location`);
+        if (hops >= MAX_REDIRECTS) throw new CommandExit(EXIT_API, `Fetching ${what} from ${url} redirected more than ${MAX_REDIRECTS} times`);
+        let target: URL;
+        try {
+          target = new URL(location, current);
+        } catch {
+          throw new CommandExit(EXIT_API, `Fetching ${what} from ${current} redirected to an invalid URL ${JSON.stringify(location)}`);
+        }
+        const next = allowedUrl(target, o.site);
+        if (!next) {
+          throw new CommandExit(EXIT_API, `Refusing to follow ${current} to ${target.href} for ${what}; skills are only fetched from ${o.site.origin}`);
+        }
+        current = next.href;
+        continue;
+      }
+      if (!res.ok) {
+        await res.body?.cancel().catch(() => {});
+        throw new CommandExit(EXIT_API, `Fetching ${what} from ${current} returned HTTP ${res.status}`);
+      }
+      const declared = Number(res.headers.get('content-length'));
+      if (Number.isFinite(declared) && declared > o.maxBytes) {
+        await res.body?.cancel().catch(() => {});
+        throw tooLarge(current);
+      }
+      const bytes = await readCapped(res, o.maxBytes);
+      if (!bytes) throw tooLarge(current);
+      return bytes;
     }
-    const declared = Number(res.headers.get('content-length'));
-    if (Number.isFinite(declared) && declared > maxBytes) {
-      await res.body?.cancel().catch(() => {});
-      throw tooLarge();
-    }
-    const bytes = await readCapped(res, maxBytes);
-    if (!bytes) throw tooLarge();
-    return bytes;
   } catch (err) {
     if (err instanceof CommandExit) throw err;
-    throw new CommandExit(EXIT_API, `Could not fetch ${what} from ${url}: ${fetchErrorText(err)}`);
+    throw new CommandExit(EXIT_API, `Could not fetch ${what} from ${current}: ${fetchErrorText(err)}`);
   }
 }
 
@@ -161,8 +219,9 @@ function isObject(v: unknown): v is Record<string, unknown> {
 
 /** Fetch and check the index. Entries this CLI can't use are skipped with a warning. */
 export async function fetchSkillIndex(base: string): Promise<SkillIndex> {
+  const site = siteOrigin(base);
   const indexUrl = skillsIndexUrl(base);
-  const bytes = await fetchBytes(indexUrl, 'the skills index', MAX_INDEX_BYTES, 'application/json');
+  const bytes = await fetchBytes(indexUrl, 'the skills index', { site, maxBytes: MAX_INDEX_BYTES, accept: 'application/json' });
   let doc: unknown;
   try {
     doc = JSON.parse(bytes.toString('utf8'));
@@ -208,12 +267,7 @@ export async function fetchSkillIndex(base: string): Promise<SkillIndex> {
   return { indexUrl, skills, warnings };
 }
 
-/**
- * Resolve an entry's url against the index URL (RFC 3986), and allow only the configured site's
- * origin. The site's index lists absolute production URLs even when served by staging or a local
- * build, so when the site URL is overridden, production URLs are fetched from the override instead:
- * an override never reaches production.
- */
+/** Resolve an entry's url against the index URL (RFC 3986) under the site-origin rule (allowedUrl). */
 export function resolveSkillUrl(entry: SkillEntry, indexUrl: string, base: string): string {
   const site = siteOrigin(base);
   let u: URL;
@@ -222,20 +276,22 @@ export function resolveSkillUrl(entry: SkillEntry, indexUrl: string, base: strin
   } catch {
     throw new CommandExit(EXIT_API, `${entry.name}: the index gives an invalid url ${JSON.stringify(entry.url)}`);
   }
-  if (u.origin === PRODUCTION_ORIGIN && site.origin !== PRODUCTION_ORIGIN) {
-    u = new URL(u.pathname + u.search, site);
-  }
-  if (u.origin !== site.origin) {
+  const allowed = allowedUrl(u, site);
+  if (!allowed) {
     throw new CommandExit(EXIT_API, `${entry.name}: refusing to fetch ${u.href}; skills are only fetched from ${site.origin}`);
   }
-  u.hash = '';
-  return u.href;
+  return allowed.href;
 }
 
 /** Fetch one SKILL.md and check it against the index digest. */
-export async function fetchSkill(entry: SkillEntry, indexUrl: string, base: string): Promise<FetchedSkill> {
+export async function fetchSkill(entry: SkillEntry, indexUrl: string, base: string, signal?: AbortSignal): Promise<FetchedSkill> {
   const url = resolveSkillUrl(entry, indexUrl, base);
-  const bytes = await fetchBytes(url, `${entry.name}/SKILL.md`, MAX_SKILL_BYTES, 'text/markdown, text/plain;q=0.9, */*;q=0.1');
+  const bytes = await fetchBytes(url, `${entry.name}/SKILL.md`, {
+    site: siteOrigin(base),
+    maxBytes: MAX_SKILL_BYTES,
+    accept: 'text/markdown, text/plain;q=0.9, */*;q=0.1',
+    signal,
+  });
   const actual = sha256Digest(bytes);
   if (actual !== entry.digest) {
     throw new CommandExit(
@@ -244,6 +300,33 @@ export async function fetchSkill(entry: SkillEntry, indexUrl: string, base: stri
     );
   }
   return { entry, url, bytes };
+}
+
+/**
+ * Fetch and verify every entry, MAX_PARALLEL_DOWNLOADS at a time. The first failure cancels the
+ * downloads in flight and stops new ones, and is what this throws. Results keep the entries' order.
+ */
+export async function fetchSkills(entries: SkillEntry[], indexUrl: string, base: string): Promise<FetchedSkill[]> {
+  const results: FetchedSkill[] = new Array(entries.length);
+  const cancel = new AbortController();
+  let failure: unknown = null;
+  let next = 0;
+  const worker = async () => {
+    while (failure === null && next < entries.length) {
+      const i = next++;
+      try {
+        results[i] = await fetchSkill(entries[i], indexUrl, base, cancel.signal);
+      } catch (err) {
+        if (failure === null) {
+          failure = err;
+          cancel.abort();
+        }
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(MAX_PARALLEL_DOWNLOADS, entries.length) }, worker));
+  if (failure !== null) throw failure;
+  return results;
 }
 
 /** The named entries, in the order given, or every entry for --all. */
@@ -276,27 +359,75 @@ export function skillFile(root: string, name: string): string {
   return file;
 }
 
-/** Root must be a directory if it exists (it may be a symlink to one). */
-function checkRoot(root: string): void {
+/**
+ * Where skills are installed. Everything below `top` must be a real directory, never a symlink.
+ * For the default .claude/skills and .agents/skills, `top` is the working directory, so a symlinked
+ * .claude in a cloned repo can't send writes elsewhere. A --dir path is the user's choice, so it is
+ * taken as it resolves and only what's below it is checked.
+ */
+export interface InstallTarget {
+  root: string;
+  top: string;
+}
+
+export function installTarget(cwd: string, o: { dir?: string; agents?: boolean }): InstallTarget {
+  if (o.dir !== undefined) {
+    const root = path.resolve(cwd, o.dir);
+    return { root, top: root };
+  }
+  return { root: path.resolve(cwd, o.agents ? AGENTS_SKILLS_DIR : DEFAULT_SKILLS_DIR), top: path.resolve(cwd) };
+}
+
+const FS_ERRORS: Record<string, string> = {
+  ENOTDIR: 'part of the path is a file, not a directory',
+  EISDIR: 'it is a directory',
+  EACCES: 'permission denied',
+  EPERM: 'operation not permitted',
+  EROFS: 'read-only file system',
+  ENOSPC: 'no space left on the device',
+  EDQUOT: 'disk quota exceeded',
+  EEXIST: 'it already exists',
+  ELOOP: 'too many levels of symlinks',
+  ENAMETOOLONG: 'the path is too long',
+};
+
+/** A file-system error as a one-line usage exit, naming the path. Null for anything else. */
+export function fsErrorExit(err: unknown): CommandExit | null {
+  const e = err as NodeJS.ErrnoException | null;
+  if (!(e instanceof Error) || typeof e.code !== 'string' || typeof e.syscall !== 'string') return null;
+  const where = typeof e.path === 'string' ? shownPath(path.resolve(e.path)) : e.syscall;
+  return new CommandExit(EXIT_USAGE, `${where}: ${FS_ERRORS[e.code] ?? e.message} (${e.code})`);
+}
+
+function asExit(err: unknown): CommandExit {
+  if (err instanceof CommandExit) return err;
+  const fsExit = fsErrorExit(err);
+  if (fsExit) return fsExit;
+  throw err;
+}
+
+/** `top` must be a directory if it exists (it may be a symlink to one: it is taken as it resolves). */
+function checkTop(top: string): void {
   let st: fs.Stats;
   try {
-    st = fs.statSync(root);
+    st = fs.statSync(top);
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code === 'ENOENT') return;
     throw err;
   }
-  if (!st.isDirectory()) throw new CommandExit(EXIT_USAGE, `${shownPath(root)} is not a directory`);
+  if (!st.isDirectory()) throw new CommandExit(EXIT_USAGE, `${shownPath(top)} is not a directory`);
 }
 
 /**
- * Walk from root to dir. Every part below root that exists must be a real directory, not a symlink,
- * so a committed symlink can't send a write somewhere else. With create, missing parts are made.
+ * Walk from top to dir with lstat. Every part below top that exists must be a real directory, not
+ * a symlink, so a committed symlink can't send a write somewhere else. With create, missing parts
+ * are made.
  */
-function walkUnder(root: string, dir: string, create: boolean): void {
-  const rel = path.relative(root, dir);
-  if (rel.startsWith('..') || path.isAbsolute(rel)) throw new CommandExit(EXIT_USAGE, `${shownPath(dir)} is outside ${shownPath(root)}`);
-  if (create) fs.mkdirSync(root, { recursive: true });
-  let cur = root;
+function walkUnder(top: string, dir: string, create: boolean): void {
+  const rel = path.relative(top, dir);
+  if (rel.startsWith('..') || path.isAbsolute(rel)) throw new CommandExit(EXIT_USAGE, `${shownPath(dir)} is outside ${shownPath(top)}`);
+  if (create) fs.mkdirSync(top, { recursive: true });
+  let cur = top;
   for (const part of rel.split(path.sep).filter(Boolean)) {
     cur = path.join(cur, part);
     let st: fs.Stats;
@@ -308,9 +439,8 @@ function walkUnder(root: string, dir: string, create: boolean): void {
       fs.mkdirSync(cur);
       continue;
     }
-    if (!st.isDirectory()) {
-      throw new CommandExit(EXIT_USAGE, `${shownPath(cur)} is not a directory (a symlink?); skills aren't written through it`);
-    }
+    if (st.isSymbolicLink()) throw new CommandExit(EXIT_USAGE, `${shownPath(cur)} is a symlink; skills aren't written through it`);
+    if (!st.isDirectory()) throw new CommandExit(EXIT_USAGE, `${shownPath(cur)} is not a directory`);
   }
 }
 
@@ -319,71 +449,99 @@ function walkUnder(root: string, dir: string, create: boolean): void {
  * differs from the published one (local edits, or an older version) is only replaced with force;
  * otherwise nothing is written at all.
  */
-export function planInstall(root: string, skills: FetchedSkill[], force: boolean): PlannedWrite[] {
-  checkRoot(root);
-  const plans: PlannedWrite[] = [];
-  const conflicts: string[] = [];
-  for (const s of skills) {
-    const file = skillFile(root, s.entry.name);
-    walkUnder(root, path.dirname(file), false);
-    const base = { name: s.entry.name, file, digest: s.entry.digest, bytes: s.bytes };
-    let st: fs.Stats;
-    try {
-      st = fs.lstatSync(file);
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
-      plans.push({ ...base, action: 'added' });
-      continue;
+export function planInstall(target: InstallTarget, skills: FetchedSkill[], force: boolean): PlannedWrite[] {
+  try {
+    checkTop(target.top);
+    walkUnder(target.top, target.root, false);
+    const plans: PlannedWrite[] = [];
+    const conflicts: string[] = [];
+    for (const s of skills) {
+      const file = skillFile(target.root, s.entry.name);
+      walkUnder(target.top, path.dirname(file), false);
+      const base = { name: s.entry.name, file, digest: s.entry.digest, bytes: s.bytes };
+      let st: fs.Stats;
+      try {
+        st = fs.lstatSync(file);
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+        plans.push({ ...base, action: 'added' });
+        continue;
+      }
+      if (st.isSymbolicLink()) throw new CommandExit(EXIT_USAGE, `${shownPath(file)} is a symlink; not writing through it`);
+      if (!st.isFile()) throw new CommandExit(EXIT_USAGE, `${shownPath(file)} is not a regular file`);
+      if (sha256Digest(fs.readFileSync(file)) === s.entry.digest) {
+        plans.push({ ...base, action: 'unchanged' });
+      } else if (force) {
+        plans.push({ ...base, action: 'updated' });
+      } else {
+        conflicts.push(shownPath(file));
+      }
     }
-    if (!st.isFile()) {
-      throw new CommandExit(EXIT_USAGE, `${shownPath(file)} is not a regular file (a symlink?); not writing through it`);
+    if (conflicts.length > 0) {
+      const verb = conflicts.length === 1 ? 'differs' : 'differ';
+      throw new CommandExit(
+        EXIT_USAGE,
+        `${conflicts.join(', ')} ${verb} from the published skill (local edits, or an older version). Nothing was written; use --force to overwrite.`,
+      );
     }
-    if (sha256Digest(fs.readFileSync(file)) === s.entry.digest) {
-      plans.push({ ...base, action: 'unchanged' });
-    } else if (force) {
-      plans.push({ ...base, action: 'updated' });
-    } else {
-      conflicts.push(shownPath(file));
-    }
+    return plans;
+  } catch (err) {
+    throw asExit(err);
   }
-  if (conflicts.length > 0) {
-    const verb = conflicts.length === 1 ? 'differs' : 'differ';
-    throw new CommandExit(
-      EXIT_USAGE,
-      `${conflicts.join(', ')} ${verb} from the published skill (local edits, or an older version). Nothing was written; use --force to overwrite.`,
-    );
-  }
-  return plans;
 }
 
-/** Write a plan made by planInstall. New files never replace one that appeared since. */
-export function writeInstall(root: string, plans: PlannedWrite[]): void {
+/** Put a new file in place, never over one that appeared since planning. */
+function linkNew(tmp: string, file: string): void {
+  try {
+    fs.linkSync(tmp, file);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === 'EEXIST') throw new CommandExit(EXIT_USAGE, `${shownPath(file)} appeared while installing; not overwriting it`);
+    // File systems without hard links: an exclusive copy still never replaces a file.
+    if (code === 'EPERM' || code === 'ENOTSUP' || code === 'EOPNOTSUPP' || code === 'ENOSYS') {
+      fs.copyFileSync(tmp, file, fs.constants.COPYFILE_EXCL);
+      return;
+    }
+    throw err;
+  }
+}
+
+function writeOne(target: InstallTarget, p: PlannedWrite): void {
+  const dir = path.dirname(p.file);
+  walkUnder(target.top, dir, true);
+  if (p.action === 'updated') {
+    const st = fs.lstatSync(p.file);
+    if (st.isSymbolicLink()) throw new CommandExit(EXIT_USAGE, `${shownPath(p.file)} is a symlink; not writing through it`);
+    if (!st.isFile()) throw new CommandExit(EXIT_USAGE, `${shownPath(p.file)} is not a regular file`);
+  }
+  // Write a temp file beside it, then link (new) or rename (update) it into place, so a reader
+  // never sees half a file.
+  const tmp = path.join(dir, `.SKILL.md.${process.pid}.${randomBytes(6).toString('hex')}.tmp`);
+  fs.writeFileSync(tmp, p.bytes, { flag: 'wx' });
+  try {
+    if (p.action === 'added') linkNew(tmp, p.file);
+    else fs.renameSync(tmp, p.file);
+  } finally {
+    fs.rmSync(tmp, { force: true });
+  }
+}
+
+/**
+ * Write a plan made by planInstall. If a write fails, the error says which skills were already
+ * written. Returns the names written.
+ */
+export function writeInstall(target: InstallTarget, plans: PlannedWrite[]): string[] {
+  const written: string[] = [];
   for (const p of plans) {
     if (p.action === 'unchanged') continue;
-    const dir = path.dirname(p.file);
-    walkUnder(root, dir, true);
-    if (p.action === 'added') {
-      try {
-        fs.writeFileSync(p.file, p.bytes, { flag: 'wx' });
-      } catch (err) {
-        if ((err as NodeJS.ErrnoException).code === 'EEXIST') {
-          throw new CommandExit(EXIT_USAGE, `${shownPath(p.file)} appeared while installing; not overwriting it`);
-        }
-        throw err;
-      }
-      continue;
-    }
-    if (!fs.lstatSync(p.file).isFile()) {
-      throw new CommandExit(EXIT_USAGE, `${shownPath(p.file)} is not a regular file (a symlink?); not writing through it`);
-    }
-    // Replace by rename, so a reader never sees half a file.
-    const tmp = path.join(dir, `.SKILL.md.${process.pid}.${randomBytes(4).toString('hex')}.tmp`);
     try {
-      fs.writeFileSync(tmp, p.bytes, { flag: 'wx' });
-      fs.renameSync(tmp, p.file);
+      writeOne(target, p);
     } catch (err) {
-      fs.rmSync(tmp, { force: true });
-      throw err;
+      const exit = asExit(err);
+      const done = written.length > 0 ? `Already written: ${written.join(', ')}.` : 'No SKILL.md was written.';
+      throw new CommandExit(exit.code, `${p.name}: ${exit.message}. ${done}`);
     }
+    written.push(p.name);
   }
+  return written;
 }
