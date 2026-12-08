@@ -240,7 +240,12 @@ hookbase tunnels start 3000            # Create and connect a tunnel
 hookbase tunnels list                  # List all tunnels
 hookbase tunnels connect <id> <port>   # Connect to existing tunnel
 hookbase listen 3000                   # Shorthand alias for tunnels start
+hookbase tunnel 3000                   # Same, also as "tunnel --port 3000" (tunnels works too)
 ```
+
+`listen`, `tunnels start` and the `tunnel <port>` shorthand take the same flags (`--name`, `--subdomain`,
+`--filter-source`, `--filter-event`, `--filter-expr`, `--filter-skip-status`, `--json`). A subcommand name
+(`tunnel list`, `tunnel s 3000`) always runs that subcommand.
 
 ### Cron Jobs
 ```bash
