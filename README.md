@@ -53,6 +53,7 @@ hookbase dashboard
 - **Webhook Tests in CI** - Pull scrubbed copies of the webhooks a destination received, replay them signed against your app, and fail the build when its handler breaks
 - **Org & Team Management** - Members, invites, 2FA, and audit logs (via browser-authenticated session)
 - **Platform Status** - Check Hookbase's own uptime from the terminal
+- **Agent Skills** - Install Hookbase's SKILL.md agent skills into your project for Claude Code and other coding agents
 - **CI/CD Ready** - JSON/XML/YAML output and environment variable support
 
 ## Commands
@@ -311,6 +312,32 @@ Treat `hookbase.tests.yaml` as code: it picks the URL the fixtures are sent to a
     HOOKBASE_TEST_SIGNING_SECRET: ${{ secrets.HOOKBASE_TEST_SIGNING_SECRET }}
 ```
 
+### Agent Skills
+```bash
+hookbase skills list                              # Skills published at www.hookbase.app
+hookbase skills show triage-failed-delivery       # Print a skill's SKILL.md
+hookbase skills install --all                     # Write .claude/skills/<name>/SKILL.md for every skill
+hookbase skills install webhook-relay-setup --agents   # .agents/skills instead (Cursor, OpenHands, Warp, ...)
+hookbase skills install --all --dir path/to/skills     # Any other skills directory
+hookbase skills install --all --force             # Replace SKILL.md files that differ from the published ones
+```
+
+Skills come from the site's [Agent Skills Discovery](https://github.com/cloudflare/agent-skills-discovery-rfc)
+index, `https://www.hookbase.app/.well-known/agent-skills/index.json`. Each SKILL.md is checked against the
+SHA-256 digest in the index before it is shown or written. Everything is fetched from the site's own origin,
+redirects included (at most three), four downloads at a time, with a 15-second timeout. `install` downloads and
+checks every skill and every target before writing any: a SKILL.md that differs from the published one (your edits,
+or an older version) is left alone unless you pass `--force`. Files are written to a temporary file and moved into
+place, and if a write fails the error names the skills already written.
+
+The default directory is `.claude/skills` under the current directory (`.agents/skills` with `--agents`). No part of
+that path below the current directory may be a symlink, so a symlinked `.claude` in a cloned repo is refused. A
+`--dir` path is used as it resolves, symlinks included, but nothing below it is written through a symlink. Set
+`HOOKBASE_SITE_URL` to install from another site, such as a local build.
+
+Exit codes: `0` done, `2` bad names or flags, a file or symlink in the way, or a file-system error (for example
+permission denied or a full disk), `3` the index or a skill couldn't be fetched or didn't match its digest.
+
 ### Interactive Dashboard
 ```bash
 hookbase dashboard    # Launch TUI dashboard
@@ -323,6 +350,7 @@ Navigate with `Tab` or number keys `1-6`, use arrow keys to browse lists, `Enter
 ```bash
 HOOKBASE_API_KEY    # API key for authentication
 HOOKBASE_API_URL    # Custom API URL
+HOOKBASE_SITE_URL   # Custom site URL for `hookbase skills` (default https://www.hookbase.app)
 HOOKBASE_ORG_ID     # Default organization ID (overrides the configured current org)
 HOOKBASE_ORG_SLUG   # Org slug to pair with HOOKBASE_ORG_ID
 HOOKBASE_DEBUG      # Set to 1/true for verbose debug output

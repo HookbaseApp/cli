@@ -21,6 +21,7 @@ import { registerInboundGroup, registerSourcesCommands, registerDestinationsComm
 import { registerOutboundGroup, registerEndpointsCommands, registerSendCommand, registerDlqCommands } from './commands/groups/outbound.js';
 import { registerToolsGroup, registerCronCommands, registerTunnelsCommands, registerApiKeysCommands } from './commands/groups/tools.js';
 import { registerFixturesCommands, registerTestCommands } from './commands/groups/testing.js';
+import { registerSkillsCommands } from './commands/groups/skills.js';
 import {
   outboundListCommand,
   outboundGetCommand,
@@ -475,6 +476,9 @@ program
 registerFixturesCommands(program);
 registerTestCommands(program);
 
+// Agent skills (SKILL.md) for Claude Code and other coding agents.
+registerSkillsCommands(program);
+
 // ============================================================================
 // Self-Update
 // ============================================================================
@@ -517,6 +521,7 @@ program
     logger.log('');
     logger.log(`Config file:  ${config.getConfigPath()}`);
     logger.log(`API URL:      ${config.getApiUrl()}`);
+    logger.log(`Site URL:     ${config.getSiteUrl()}`);
     logger.log(`Auth Token:   ${config.getAuthToken() ? '***' : 'Not set'}`);
     logger.log(`Organization: ${config.getCurrentOrg()?.slug || 'Not set'}`);
     logger.log('');
@@ -524,6 +529,7 @@ program
     logger.log('');
     logger.log(`HOOKBASE_API_KEY:  ${process.env.HOOKBASE_API_KEY ? 'Set' : 'Not set'}`);
     logger.log(`HOOKBASE_API_URL:  ${process.env.HOOKBASE_API_URL || 'Not set'}`);
+    logger.log(`HOOKBASE_SITE_URL: ${process.env.HOOKBASE_SITE_URL || 'Not set'}`);
     logger.log(`HOOKBASE_ORG_ID:   ${process.env.HOOKBASE_ORG_ID || 'Not set'}`);
     logger.log(`HOOKBASE_DEBUG:    ${process.env.HOOKBASE_DEBUG || 'Not set'}`);
   });
@@ -695,6 +701,7 @@ Command Groups:
   session       Browser-authenticated session (2FA, member mgmt, key rotation)
   2fa           Manage two-factor authentication
   audit-logs    View and export organization audit logs
+  skills        Install Hookbase agent skills into your project (.claude/skills)
 
 Examples:
   $ hookbase login
@@ -704,6 +711,7 @@ Examples:
   $ hookbase outbound applications create
   $ hookbase tools tunnels start 3000
   $ hookbase tools cron groups get my-group-slug
+  $ hookbase skills install --all
   $ hookbase sources list              (backward-compatible shorthand)
 
 Tip: Sources, destinations, and cron groups accept slugs in place of IDs.
