@@ -237,10 +237,71 @@ export function registerCronCommands(parent: Command): Command {
   return cron;
 }
 
+/**
+ * The options of `tunnels start` and `listen` (and so of the `tunnels <port>` shorthand), kept in
+ * one place so the three forms take the same flags.
+ */
+export function addTunnelStartOptions(cmd: Command): Command {
+  return cmd
+    .option('-n, --name <name>', 'Tunnel name')
+    .option('-s, --subdomain <subdomain>', 'Custom subdomain (default: random)')
+    .option('--filter-source <slug>', 'Only forward events from this source slug (repeatable)', (v: string, prev: string[] = []) => prev.concat(v), [])
+    .option('--filter-event <pattern>', 'Only forward events matching this glob (repeatable). Provider handshakes (Slack url_verification, Zoom, Okta, SNS) are answered by Hookbase ingest, not the tunnel — point the vendor at the source ingest URL, not the tunnel URL', (v: string, prev: string[] = []) => prev.concat(v), [])
+    .option('--filter-expr <jsonata>', 'Only forward events where this JSONata expression is truthy (provider handshakes sent to a source ingest URL are answered by Hookbase ingest and never reach it)')
+    .option('--filter-skip-status <code>', 'HTTP status returned to relay for filtered-out requests', '204')
+    .option('--json', 'Output as JSON')
+    .option('--xml', 'Output as XML')
+    .option('--yaml', 'Output as YAML');
+}
+
+type TunnelStartOptions = Parameters<typeof tunnelsStartCommand>[1];
+
+/**
+ * `hookbase tunnels <port>` / `hookbase tunnels --port <port>` (also `tunnel`): shorthand for
+ * `hookbase listen <port>`. A first argument that names a subcommand or alias still runs that
+ * subcommand; with neither a port nor a subcommand the group's help is shown, as before.
+ */
+async function tunnelsShorthandAction(
+  portArg: string | undefined,
+  options: TunnelStartOptions & { port?: string },
+  command: Command,
+): Promise<void> {
+  const { port: portOption, ...startOptions } = options;
+  const name = command.name();
+  if (portArg !== undefined && portOption !== undefined) {
+    command.error(`error: give the port once, as "hookbase ${name} ${portArg}" or "hookbase ${name} --port ${portOption}"`, { code: 'hookbase.tunnelPort' });
+  }
+  const port = portArg ?? portOption;
+  if (port === undefined) {
+    command.help({ error: true });
+  }
+  const valid = /^\d{1,5}$/.test(port) && Number(port) >= 1 && Number(port) <= 65535;
+  if (!valid) {
+    if (portOption !== undefined || /^\d+$/.test(port)) {
+      command.error(`error: invalid port "${port}": use a local port number from 1 to 65535`, { code: 'hookbase.tunnelPort' });
+    }
+    const subcommands = command.commands.map((c) => c.name());
+    command.error(
+      `error: "${port}" is neither a port number nor a ${name} command.\n` +
+      `Use a local port (e.g. "hookbase ${name} 3000") or one of: ${subcommands.join(', ')}`,
+      { code: 'hookbase.tunnelPort' },
+    );
+  }
+  await tunnelsStartCommand(port, startOptions);
+}
+
 export function registerTunnelsCommands(parent: Command): Command {
-  const tunnels = parent
-    .command('tunnels')
-    .description('Manage localhost tunnels');
+  const tunnels = addTunnelStartOptions(
+    parent
+      .command('tunnels')
+      .description('Manage localhost tunnels, or "tunnels <port>" to start one')
+      .usage('[port] [options] | <command> [options]')
+      .argument('[port]', 'Local port to tunnel: shorthand for "hookbase listen <port>"')
+      .option('--port <port>', 'Local port to tunnel (same as the [port] argument)')
+      // Commander drops the implicit `help [command]` subcommand once a group has an action;
+      // keep `hookbase tunnels help <command>` working as it did before the shorthand.
+      .helpCommand(true),
+  ).action(tunnelsShorthandAction);
 
   tunnels
     .command('list')
@@ -255,7 +316,7 @@ export function registerTunnelsCommands(parent: Command): Command {
     .command('create')
     .description('Create a new tunnel (without connecting)')
     .option('-n, --name <name>', 'Tunnel name')
-    .option('-s, --subdomain <subdomain>', 'Custom subdomain (Pro plan)')
+    .option('-s, --subdomain <subdomain>', 'Custom subdomain (default: random)')
     .option('-y, --yes', 'Skip confirmation')
     .option('--json', 'Output as JSON')
     .option('--xml', 'Output as XML')
@@ -270,20 +331,12 @@ export function registerTunnelsCommands(parent: Command): Command {
     .option('--yaml', 'Output as YAML')
     .action(tunnelsConnectCommand);
 
-  tunnels
-    .command('start <port>')
-    .alias('s')
-    .description('Create and connect a tunnel in one step')
-    .option('-n, --name <name>', 'Tunnel name')
-    .option('-s, --subdomain <subdomain>', 'Custom subdomain (Pro plan)')
-    .option('--filter-source <slug>', 'Only forward events from this source slug (repeatable)', (v: string, prev: string[] = []) => prev.concat(v), [])
-    .option('--filter-event <pattern>', 'Only forward events matching this glob (repeatable). Provider handshakes (Slack url_verification, Zoom, Okta, SNS) are answered by Hookbase ingest, not the tunnel — point the vendor at the source ingest URL, not the tunnel URL', (v: string, prev: string[] = []) => prev.concat(v), [])
-    .option('--filter-expr <jsonata>', 'Only forward events where this JSONata expression is truthy (provider handshakes sent to a source ingest URL are answered by Hookbase ingest and never reach it)')
-    .option('--filter-skip-status <code>', 'HTTP status returned to relay for filtered-out requests', '204')
-    .option('--json', 'Output as JSON')
-    .option('--xml', 'Output as XML')
-    .option('--yaml', 'Output as YAML')
-    .action(tunnelsStartCommand);
+  addTunnelStartOptions(
+    tunnels
+      .command('start <port>')
+      .alias('s')
+      .description('Create and connect a tunnel in one step'),
+  ).action(tunnelsStartCommand);
 
   tunnels
     .command('get <tunnelId>')
@@ -325,7 +378,7 @@ export function registerTunnelsCommands(parent: Command): Command {
     .command('proxy <port>')
     .description('Start a bidirectional outbound proxy through Hookbase')
     .option('-n, --name <name>', 'Tunnel name')
-    .option('-s, --subdomain <subdomain>', 'Custom subdomain (Pro plan)')
+    .option('-s, --subdomain <subdomain>', 'Custom subdomain (default: random)')
     .option('--hosts <hosts>', 'Comma-separated allowed target hostnames (required)')
     .option('--json', 'Output as JSON')
     .option('--xml', 'Output as XML')

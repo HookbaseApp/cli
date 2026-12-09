@@ -97,7 +97,7 @@ export async function tunnelsCreateCommand(options: {
       });
 
       const customSubdomain = await confirm({
-        message: 'Set a custom subdomain? (Pro feature)',
+        message: 'Set a custom subdomain?',
         default: false,
       });
 

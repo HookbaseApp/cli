@@ -19,7 +19,7 @@ import { tunnelsStartCommand } from './commands/tunnels.js';
 import { initCommand } from './commands/init.js';
 import { registerInboundGroup, registerSourcesCommands, registerDestinationsCommands, registerRoutesCommands, registerTransformsCommands, registerSchemasCommands, registerFiltersCommands, registerNotificationChannelsCommands, registerEventsCommands, registerDeliveriesCommands } from './commands/groups/inbound.js';
 import { registerOutboundGroup, registerEndpointsCommands, registerSendCommand, registerDlqCommands } from './commands/groups/outbound.js';
-import { registerToolsGroup, registerCronCommands, registerTunnelsCommands, registerApiKeysCommands } from './commands/groups/tools.js';
+import { registerToolsGroup, registerCronCommands, registerTunnelsCommands, registerApiKeysCommands, addTunnelStartOptions } from './commands/groups/tools.js';
 import { registerFixturesCommands, registerTestCommands } from './commands/groups/testing.js';
 import { registerSkillsCommands } from './commands/groups/skills.js';
 import {
@@ -433,19 +433,11 @@ program
   .option('--json', 'Emit newline-delimited JSON instead of formatted text')
   .action(streamCommand);
 
-program
-  .command('listen <port>')
-  .description('Listen for webhook events forwarded to localhost (alias for tunnels start)')
-  .option('-n, --name <name>', 'Tunnel name')
-  .option('-s, --subdomain <subdomain>', 'Custom subdomain (Pro plan)')
-  .option('--filter-source <slug>', 'Only forward events from this source slug (repeatable)', (v: string, prev: string[] = []) => prev.concat(v), [])
-  .option('--filter-event <pattern>', 'Only forward events matching this glob (repeatable). Provider handshakes (Slack url_verification, Zoom, Okta, SNS) are answered by Hookbase ingest, not the tunnel — point the vendor at the source ingest URL, not the tunnel URL', (v: string, prev: string[] = []) => prev.concat(v), [])
-  .option('--filter-expr <jsonata>', 'Only forward events where this JSONata expression is truthy (provider handshakes sent to a source ingest URL are answered by Hookbase ingest and never reach it)')
-  .option('--filter-skip-status <code>', 'HTTP status returned to relay for filtered-out requests', '204')
-  .option('--json', 'Output as JSON')
-  .option('--xml', 'Output as XML')
-  .option('--yaml', 'Output as YAML')
-  .action(tunnelsStartCommand);
+addTunnelStartOptions(
+  program
+    .command('listen <port>')
+    .description('Listen for webhook events forwarded to localhost (alias for tunnels start)'),
+).action(tunnelsStartCommand);
 
 program
   .command('init')
@@ -694,7 +686,7 @@ Command Groups:
 
   tools         Developer tools
     cron          Manage cron jobs (also: cron groups)
-    tunnels       Manage localhost tunnels
+    tunnels       Manage localhost tunnels ("tunnels <port>" starts one)
     api-keys      Manage API keys
 
   org           Manage organizations, members, and invites
@@ -710,6 +702,7 @@ Examples:
   $ hookbase inbound destinations get my-dest-slug
   $ hookbase outbound applications create
   $ hookbase tools tunnels start 3000
+  $ hookbase tunnel 3000               (same as hookbase listen 3000)
   $ hookbase tools cron groups get my-group-slug
   $ hookbase skills install --all
   $ hookbase sources list              (backward-compatible shorthand)
