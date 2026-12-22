@@ -125,8 +125,42 @@ describe('cron follow (watch)', () => {
   });
 
   it('prints a status added later under its own name, not as PENDING', () => {
-    cron.printExecution({ ...SUCCESS, status: 'some_future_status' });
-    expect(text()).toContain('SOME_FUTURE_STATUS');
+    cron.printExecution({ ...SUCCESS, status: 'queued' });
+    expect(text()).toContain('<dim>QUEUED ');
     expect(text()).not.toContain('PENDING');
+  });
+
+  // What the terminal shows: the colour markers (escape codes, with the real logger) take no width.
+  const visible = (line: string) => line.replace(/<(green|red|yellow|blue|cyan|dim)>/g, '');
+  const SAME_TIME = { startedAt: SUCCESS.startedAt };
+
+  it('lines up the HTTP and latency columns whether or not a run has an HTTP status', () => {
+    cron.printExecution({ ...SUCCESS, ...SAME_TIME }, 'Nightly sync');
+    cron.printExecution({ ...FAILED, ...SAME_TIME }, 'Nightly sync');
+    cron.printExecution({ ...SUCCESS, ...SAME_TIME, status: 'running', responseStatus: null, latencyMs: null }, 'Nightly sync');
+    cron.printExecution({ ...SKIPPED, ...SAME_TIME }, 'Nightly sync');
+    cron.printExecution({ ...FAILED, ...SAME_TIME, responseStatus: null, latencyMs: 30000, errorMessage: 'timeout' }, 'Nightly sync');
+
+    const rows = out.filter((line) => line.includes('HTTP ')).map(visible);
+    expect(rows).toHaveLength(5);
+    for (const row of rows) expect(row.indexOf('HTTP ')).toBe(rows[0].indexOf('HTTP '));
+    // The latency starts in the same column on every row.
+    expect(rows.map((row) => row.slice(row.indexOf('HTTP ')))).toEqual([
+      'HTTP 200 40ms',
+      'HTTP 500 80ms',
+      'HTTP -   -',
+      'HTTP -   -',
+      'HTTP -   30000ms',
+    ]);
+  });
+
+  it('cuts a status added later to the status column, so the columns after it stay put', () => {
+    cron.printExecution({ ...SUCCESS, ...SAME_TIME });
+    cron.printExecution({ ...SUCCESS, ...SAME_TIME, status: 'some_future_status' });
+
+    const [known, future] = out.map(visible);
+    expect(future).toContain('SOME_F… HTTP ');
+    expect(future).not.toContain('SOME_FUTURE_STATUS');
+    expect(future.indexOf('HTTP ')).toBe(known.indexOf('HTTP '));
   });
 });

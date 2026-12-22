@@ -6,6 +6,7 @@ import * as logger from '../lib/logger.js';
 import { requireAuth } from '../lib/requireAuth.js';
 import { formatOutput } from '../lib/output.js';
 import { cronExecutionTone, skippedRunReason, skippedRunReasons, summarizeCronExecutions } from '../lib/cronStatus.js';
+import { sanitizeTerminalText, truncateText } from '../lib/shadow.js';
 
 /** Helper to check if an error is a prompt cancellation (Ctrl+C) */
 function isPromptCancelled(error: unknown): boolean {
@@ -1013,28 +1014,37 @@ export async function cronFollowCommand(options: {
   await new Promise(() => {});
 }
 
+/** Visible widths of the `cron follow` status and HTTP columns: SUCCESS, and a 3-digit code. */
+const FOLLOW_STATUS_WIDTH = 7;
+const FOLLOW_HTTP_WIDTH = 3;
+
 /** One line per execution for `cron follow` (alias `watch`), plus its error or skip reason. */
 export function printExecution(exec: any, jobName?: string): void {
   const startedAt = exec.started_at || exec.startedAt;
   const timestamp = new Date(startedAt).toLocaleTimeString();
-  // The label is padded before it is coloured, so every status takes the same width whatever the
-  // colour's escape codes add.
+  // Each column is padded before it is coloured, so it takes the same width whatever the colour's
+  // escape codes add, and with or without a colour at all.
   const tone = cronExecutionTone(exec.status);
   const status = tone === 'success'
-    ? logger.green('SUCCESS'.padEnd(7))
+    ? logger.green('SUCCESS'.padEnd(FOLLOW_STATUS_WIDTH))
     : tone === 'failure'
-    ? logger.red('FAILED'.padEnd(7))
+    ? logger.red('FAILED'.padEnd(FOLLOW_STATUS_WIDTH))
     : tone === 'in_progress'
-    ? logger.yellow('PENDING'.padEnd(7))
-    // 'skipped' (refused at the monthly event quota, not sent), or a status added later.
-    : logger.dimText(String(exec.status ?? 'UNKNOWN').toUpperCase().padEnd(7));
+    ? logger.yellow('PENDING'.padEnd(FOLLOW_STATUS_WIDTH))
+    // 'skipped' (refused at the monthly event quota, not sent), or a status added later, cut to
+    // the column so the columns after it stay in place.
+    : logger.dimText(
+        truncateText((sanitizeTerminalText(exec.status) || 'unknown').toUpperCase(), FOLLOW_STATUS_WIDTH)
+          .padEnd(FOLLOW_STATUS_WIDTH),
+      );
 
   const respStatus = exec.response_status ?? exec.responseStatus;
   const httpStatus = respStatus
     ? (respStatus >= 200 && respStatus < 300
-        ? logger.green(String(respStatus))
-        : logger.red(String(respStatus)))
-    : '-';
+        ? logger.green(String(respStatus).padEnd(FOLLOW_HTTP_WIDTH))
+        : logger.red(String(respStatus).padEnd(FOLLOW_HTTP_WIDTH)))
+    // No response: a run in flight, one that got no answer, or one skipped and never sent.
+    : '-'.padEnd(FOLLOW_HTTP_WIDTH);
 
   const latency = (exec.latency_ms ?? exec.latencyMs) ? `${exec.latency_ms ?? exec.latencyMs}ms` : '-';
 
@@ -1042,7 +1052,7 @@ export function printExecution(exec: any, jobName?: string): void {
     `${logger.dimText(timestamp)} ` +
     `${jobName ? logger.cyan(jobName.padEnd(20)) + ' ' : ''}` +
     `${status} ` +
-    `HTTP ${httpStatus.padEnd(12)} ` +
+    `HTTP ${httpStatus} ` +
     `${logger.dimText(latency)}`
   );
 
