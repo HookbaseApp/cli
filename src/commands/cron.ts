@@ -1014,14 +1014,24 @@ export async function cronFollowCommand(options: {
   await new Promise(() => {});
 }
 
-/** Visible widths of the `cron follow` status and HTTP columns: SUCCESS, and a 3-digit code. */
+/**
+ * Visible widths of the `cron follow` job name, status and HTTP columns: the name as it always
+ * was, SUCCESS, and a 3-digit code.
+ */
+const FOLLOW_JOB_NAME_WIDTH = 20;
 const FOLLOW_STATUS_WIDTH = 7;
 const FOLLOW_HTTP_WIDTH = 3;
 
 /** One line per execution for `cron follow` (alias `watch`), plus its error or skip reason. */
 export function printExecution(exec: any, jobName?: string): void {
   const startedAt = exec.started_at || exec.startedAt;
-  const timestamp = new Date(startedAt).toLocaleTimeString();
+  // A 2-digit hour, so the time is as wide at 9:59 as at 10:00 (a 12-hour locale drops the zero).
+  const timestamp = new Date(startedAt).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+  // Following every job prints each run under its job's name: cut to the column like the status,
+  // and terminal-safe, since it is the job owner's text.
+  const name = jobName
+    ? truncateText(sanitizeTerminalText(jobName), FOLLOW_JOB_NAME_WIDTH).padEnd(FOLLOW_JOB_NAME_WIDTH)
+    : '';
   // Each column is padded before it is coloured, so it takes the same width whatever the colour's
   // escape codes add, and with or without a colour at all.
   const tone = cronExecutionTone(exec.status);
@@ -1050,7 +1060,7 @@ export function printExecution(exec: any, jobName?: string): void {
 
   logger.log(
     `${logger.dimText(timestamp)} ` +
-    `${jobName ? logger.cyan(jobName.padEnd(20)) + ' ' : ''}` +
+    `${name ? logger.cyan(name) + ' ' : ''}` +
     `${status} ` +
     `HTTP ${httpStatus} ` +
     `${logger.dimText(latency)}`

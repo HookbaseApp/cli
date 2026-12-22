@@ -163,4 +163,29 @@ describe('cron follow (watch)', () => {
     expect(future).not.toContain('SOME_FUTURE_STATUS');
     expect(future.indexOf('HTTP ')).toBe(known.indexOf('HTTP '));
   });
+
+  it('keeps the HTTP column in place from a single-digit hour to a double-digit one', () => {
+    // 9:59:00 and 10:00:00 local time. In a 12-hour locale (Node's default, en-US) the hour has no
+    // leading zero unless asked for, so the second time is a column wider.
+    cron.printExecution({ ...SUCCESS, startedAt: new Date(2026, 11, 21, 9, 59, 0).toISOString() }, 'Nightly sync');
+    cron.printExecution({ ...SUCCESS, startedAt: new Date(2026, 11, 21, 10, 0, 0).toISOString() }, 'Nightly sync');
+
+    const [before, after] = out.map(visible);
+    expect(after.indexOf('HTTP ')).toBe(before.indexOf('HTTP '));
+  });
+
+  it('cuts a long job name to its column, so following every job keeps the HTTP column in place', () => {
+    // `cron follow` with no job id prints every job's runs, each under its own name.
+    cron.printExecution({ ...SUCCESS, ...SAME_TIME }, 'Nightly sync');
+    cron.printExecution({ ...SUCCESS, ...SAME_TIME }, 'Nightly inventory sync for warehouse 7');
+    cron.printExecution({ ...SUCCESS, ...SAME_TIME }, 'Bad \x1b[31mname\x1b[0m\nhere');
+
+    const [short, long, unsafe] = out.map(visible);
+    expect(long).toContain('Nightly inventory s… SUCCESS');
+    expect(long.indexOf('HTTP ')).toBe(short.indexOf('HTTP '));
+    // The name is the job owner's text: no escape codes or line breaks reach the terminal.
+    expect(unsafe).toContain('Bad name here');
+    expect(unsafe).not.toContain('\x1b');
+    expect(unsafe.indexOf('HTTP ')).toBe(short.indexOf('HTTP '));
+  });
 });
