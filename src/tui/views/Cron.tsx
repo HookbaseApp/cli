@@ -5,6 +5,7 @@ import SelectInput from 'ink-select-input';
 import Spinner from 'ink-spinner';
 import * as api from '../../lib/api.js';
 import { cronExecutionInkColor, skippedRunReason } from '../../lib/cronStatus.js';
+import { sanitizeTerminalText, truncateText } from '../../lib/shadow.js';
 
 interface CronViewProps {
   cronJobs: api.CronJob[];
@@ -46,10 +47,12 @@ function formatLocalDateTime(dateStr: string | null | undefined): string {
   return date.toLocaleString();
 }
 
+// A 2-digit hour, so the time is as wide at 9:59 as at 10:00 (a 12-hour locale drops the zero) and
+// the Recent Executions columns after it stay in place.
 function formatLocalTime(dateStr: string | null | undefined): string {
   const date = parseUTCDate(dateStr);
   if (!date) return '-';
-  return date.toLocaleTimeString();
+  return date.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit', second: '2-digit' });
 }
 
 function formatRelativeTime(dateStr: string | null | undefined): string {
@@ -417,14 +420,16 @@ function CronDetail({ jobId, jobs, onBack, onRefresh }: {
               <Box key={exec.id}>
                 <Text dimColor>{formatLocalTime(exec.startedAt)} </Text>
                 <Text color={cronExecutionInkColor(exec.status)}>
-                  {exec.status.padEnd(7)}
+                  {/* A status newer than this CLI is cut to the column, as in `cron follow`. */}
+                  {truncateText(sanitizeTerminalText(exec.status) || 'unknown', 7).padEnd(7)}
                 </Text>
                 {exec.status === 'skipped' ? (
                   // Refused at the monthly event quota: not sent, so no HTTP status or latency.
                   <Text dimColor wrap="truncate-end"> not sent: {skippedRunReason(exec)}</Text>
                 ) : (
                   <>
-                    <Text dimColor> HTTP {exec.responseStatus || '-'} </Text>
+                    {/* Padded to a 3-digit code, so the latency lines up with or without a response. */}
+                    <Text dimColor> HTTP {String(exec.responseStatus || '-').padEnd(3)} </Text>
                     <Text dimColor>{exec.latencyMs ? `${exec.latencyMs}ms` : ''}</Text>
                   </>
                 )}

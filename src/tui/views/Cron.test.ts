@@ -95,4 +95,25 @@ describe('TUI cron detail: Recent Executions', () => {
     expect(lineWith(lines, 'skipped')).toContain('not sent: no reason given');
     expect(lineWith(lines, 'running')).toContain('HTTP -');
   });
+
+  it('keeps the HTTP and latency columns in place across rows', async () => {
+    // 09:59 then 10:00 local time (a 12-hour locale drops the hour's zero unless asked), a run
+    // with no response, and a status newer than this CLI.
+    const nineFiftyNine = new Date(2026, 11, 21, 9, 59, 0).toISOString();
+    const ten = new Date(2026, 11, 21, 10, 0, 0).toISOString();
+    const lines = await renderDetail([
+      row({ id: 'exec_3', status: 'success', responseStatus: 200, latencyMs: 42, startedAt: nineFiftyNine }),
+      row({ id: 'exec_2', status: 'failed', latencyMs: 30000, errorMessage: 'timeout', startedAt: ten }),
+      row({ id: 'exec_1', status: 'some_future_status', responseStatus: 200, latencyMs: 5, startedAt: ten }),
+    ]);
+    const rows = [lineWith(lines, 'success'), lineWith(lines, 'failed'), lineWith(lines, 'some_f')];
+    expect(rows[2]).toContain('some_f… HTTP');
+    for (const r of rows) expect(r.indexOf('HTTP ')).toBe(rows[0].indexOf('HTTP '));
+    // Up to the detail box's right border.
+    expect(rows.map((r) => r.slice(r.indexOf('HTTP ')).replace(/\s*│\s*$/, ''))).toEqual([
+      'HTTP 200 42ms',
+      'HTTP -   30000ms',
+      'HTTP 200 5ms',
+    ]);
+  });
 });
