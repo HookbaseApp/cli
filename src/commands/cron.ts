@@ -635,13 +635,9 @@ export async function cronTriggerCommand(
     if (latency) {
       logger.log(`Latency:      ${latency}ms`);
     }
-    if (execution.status === 'skipped') {
-      logger.log(`Reason:       ${skippedRunReason(execution)}`);
-    } else {
-      const execError = execution.error || execution.error_message || execution.errorMessage;
-      if (execError) {
-        logger.log(`Error:        ${logger.red(execError)}`);
-      }
+    const execError = execution.error || execution.error_message || execution.errorMessage;
+    if (execError) {
+      logger.log(`Error:        ${logger.red(execError)}`);
     }
     logger.log('');
   }

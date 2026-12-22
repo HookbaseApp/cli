@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
-// Cron execution history, follow/watch and trigger output, with the real api module and fetch
+// Cron execution history and follow/watch output, with the real api module and fetch
 // mocked. Wire shape: GET /api/cron/:id/executions answers { executions } from
 // fn_cron_get_executions, camelCased (api/src/routes/cron.ts). A scheduled run the monthly event
 // quota refused is a finished 'skipped' row: errorMessage holds the reason, no response fields,
