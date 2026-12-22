@@ -5,7 +5,7 @@ import * as logger from '../lib/logger.js';
 import { askAdvanced, gatedPrompt, ensureFeature, loadFeatures, featureEnabled } from '../lib/advanced.js';
 import { readJsonArg, isJsonObject, parseJsonField } from '../lib/parseJson.js';
 import {
-  WAREHOUSE_TYPES, QUEUE_TYPES, anyBridgeFlag, buildBridgeConfig, describeDestinationConfig, type BridgeFlags,
+  WAREHOUSE_TYPES, QUEUE_TYPES, BATCHING_DETAIL, anyBridgeFlag, buildBridgeConfig, describeDestinationConfig, type BridgeFlags,
 } from '../lib/destinationConfig.js';
 
 import { requireAuth } from '../lib/requireAuth.js';
@@ -54,6 +54,21 @@ function readConfigFlag(raw: string): Record<string, unknown> | null {
   if (!parsed.ok) { logger.error(parsed.error); return null; }
   if (!isJsonObject(parsed.value)) { logger.error('--config must be a JSON object'); return null; }
   return parsed.value;
+}
+
+/**
+ * A whole-number flag in [min, max], or an error naming the flag. parseInt truncated "2.5" to 2 and
+ * read "10abc" as 10; the API refuses a fraction (every destination number is an INTEGER column).
+ */
+export function parseWholeNumberFlag(
+  raw: string, flag: string, min: number, max: number,
+): { ok: true; value: number } | { ok: false; error: string } {
+  const text = raw.trim();
+  const n = Number(text);
+  if (!/^-?\d+$/.test(text) || !Number.isSafeInteger(n) || n < min || n > max) {
+    return { ok: false, error: `${flag} must be a whole number from ${min} to ${max} (got "${raw}")` };
+  }
+  return { ok: true, value: n };
 }
 
 /** Parse 0..86400 for --grace-period; null (after logging) when invalid. */
@@ -226,8 +241,7 @@ async function runDestinationAdvancedWizard(
       const cfgRaw = await input({ message: `Config for ${chosen} (JSON object):` });
       const cfg = parseJsonFlag(cfgRaw, 'config');
       if (cfg) dest.config = cfg;
-      const batch = await number({ message: 'Batch size (1-1000, blank = 1):', min: 1, max: 1000, required: false });
-      if (batch) dest.batchSize = batch;
+      // No batch-size question: batchSize is stored but doesn't change batching (BATCHING_DETAIL).
     }
   }
 }
@@ -308,9 +322,21 @@ export async function destinationsCreateCommand(options: {
   const dest: Parameters<typeof api.createDestination>[0] = { name: '' };
   const flagHeaders = parseHeaderFlags(options.header);
   if (flagHeaders) dest.headers = flagHeaders;
-  if (options.timeout) dest.timeoutMs = parseInt(options.timeout, 10);
-  if (options.batchSize) dest.batchSize = parseInt(options.batchSize, 10);
-  if (options.batchWindow) dest.batchWindowSeconds = parseInt(options.batchWindow, 10);
+  // Ranges as api/src/routes/destinations.ts checks them (z.number().int()).
+  const numberFlags: Array<[string | undefined, string, number, number, (n: number) => void]> = [
+    [options.timeout, '--timeout', 1000, 60000, (n) => { dest.timeoutMs = n; }],
+    [options.batchSize, '--batch-size', 1, 1000, (n) => { dest.batchSize = n; }],
+    [options.batchWindow, '--batch-window', 0, 300, (n) => { dest.batchWindowSeconds = n; }],
+  ];
+  for (const [raw, flag, min, max, set] of numberFlags) {
+    if (raw === undefined) continue;
+    const parsed = parseWholeNumberFlag(raw, flag, min, max);
+    if (!parsed.ok) { logger.error(parsed.error); return; }
+    set(parsed.value);
+  }
+  if (options.batchSize !== undefined || options.batchWindow !== undefined) {
+    logger.dim(`Note: --batch-size and --batch-window are stored, but batching doesn't use them: ${BATCHING_DETAIL}.`);
+  }
   if (options.fieldMapping) {
     try {
       const fm = JSON.parse(options.fieldMapping);
@@ -357,11 +383,13 @@ export async function destinationsCreateCommand(options: {
       if (mode === 'off') {
         dest.throttle = { mode: 'off' };
       } else if (mode === 'rate') {
-        const rateLimit = options.throttleRate ? parseInt(options.throttleRate, 10) : undefined;
-        if (!rateLimit) {
+        if (options.throttleRate === undefined) {
           logger.error('--throttle-rate is required when --throttle-mode is "rate"');
           return;
         }
+        const rate = parseWholeNumberFlag(options.throttleRate, '--throttle-rate', 1, 100000);
+        if (!rate.ok) { logger.error(rate.error); return; }
+        const rateLimit = rate.value;
         const rateUnit = options.throttleUnit || 'minute';
         if (rateUnit !== 'second' && rateUnit !== 'minute' && rateUnit !== 'hour') {
           logger.error(`Invalid --throttle-unit "${rateUnit}" (use second|minute|hour)`);
@@ -369,15 +397,18 @@ export async function destinationsCreateCommand(options: {
         }
         dest.throttle = { mode: 'rate', rateLimit, rateUnit };
       } else {
-        const maxConcurrency = options.throttleConcurrency ? parseInt(options.throttleConcurrency, 10) : undefined;
-        if (!maxConcurrency) {
+        if (options.throttleConcurrency === undefined) {
           logger.error('--throttle-concurrency is required when --throttle-mode is "concurrency"');
           return;
         }
-        dest.throttle = { mode: 'concurrency', maxConcurrency };
+        const concurrency = parseWholeNumberFlag(options.throttleConcurrency, '--throttle-concurrency', 1, 1000);
+        if (!concurrency.ok) { logger.error(concurrency.error); return; }
+        dest.throttle = { mode: 'concurrency', maxConcurrency: concurrency.value };
       }
-      if (dest.throttle.mode !== 'off' && options.throttleQueueLimit) {
-        dest.throttle.queueLimit = parseInt(options.throttleQueueLimit, 10);
+      if (dest.throttle.mode !== 'off' && options.throttleQueueLimit !== undefined) {
+        const queueLimit = parseWholeNumberFlag(options.throttleQueueLimit, '--throttle-queue-limit', 1, 100000);
+        if (!queueLimit.ok) { logger.error(queueLimit.error); return; }
+        dest.throttle.queueLimit = queueLimit.value;
       }
     }
     if (options.staticIp === true) {

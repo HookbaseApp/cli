@@ -1,6 +1,7 @@
 import { Option } from 'commander';
 import type { Command } from 'commander';
 import { DELIVERY_STATUSES, CONNECTION_PROVIDERS, RECOVERY_ITEM_STATUSES, TRANSFORM_HEADERS, TRANSFORM_TEST_MAX_HEADERS } from '../../lib/api.js';
+import { BATCHING_NOTE } from '../../lib/destinationConfig.js';
 import {
   sourcesListCommand,
   sourcesCreateCommand,
@@ -352,12 +353,12 @@ export function registerDestinationsCommands(parent: Command): Command {
     .option('--auth-token <token>', 'Bearer token (with --auth-type bearer)')
     .option('--auth-user <user>', 'Username (with --auth-type basic)')
     .option('--auth-pass <pass>', 'Password (with --auth-type basic)')
-    .option('--timeout <ms>', 'Request timeout in ms (1000-60000)')
+    .option('--timeout <ms>', 'Request timeout in ms, a whole number from 1000 to 60000')
     .option('--throttle-mode <mode>', 'Throttle mode: off|rate|concurrency (paid plans)')
-    .option('--throttle-rate <n>', 'Rate limit (requests) — with --throttle-mode rate')
+    .option('--throttle-rate <n>', 'Rate limit (requests), a whole number from 1 to 100000 — with --throttle-mode rate')
     .option('--throttle-unit <unit>', 'Rate unit: second|minute|hour, default minute — with --throttle-mode rate')
-    .option('--throttle-concurrency <n>', 'Max in-flight requests — with --throttle-mode concurrency')
-    .option('--throttle-queue-limit <n>', 'Queue depth backpressure threshold (optional, non-off modes)')
+    .option('--throttle-concurrency <n>', 'Max in-flight requests, a whole number from 1 to 1000 — with --throttle-mode concurrency')
+    .option('--throttle-queue-limit <n>', 'Queue depth backpressure threshold, a whole number from 1 to 100000 (optional, non-off modes)')
     .option('--type <type>', 'Destination type: http|s3|r2|gcs|azure_blob|sqs|eventbridge|servicebus|pubsub|oci_queue|bridge (warehouse/queue types are Pro+; bridge publishes inbound events as outbound events)')
     .option('--config <json|@file>', 'JSON config object for warehouse/queue/bridge types')
     .option('--event-type-source <source>', 'Bridge: fixed|field (implied by --event-type or --event-type-field)')
@@ -366,8 +367,8 @@ export function registerDestinationsCommands(parent: Command): Command {
     .option('--event-type-prefix <prefix>', 'Bridge: prefix for a field-derived event type (e.g. stripe.)')
     .option('--application <id>', 'Bridge: publish only to this outbound application\'s endpoints')
     .option('--allow-unverified-sources', 'Bridge: also publish events whose sender the source did not verify')
-    .option('--batch-size <n>', 'Batch size for warehouse/queue types (1-1000)')
-    .option('--batch-window <s>', 'Batch window in seconds (0-300)')
+    .option('--batch-size <n>', `Batch size, a whole number from 1 to 1000: ${BATCHING_NOTE}`)
+    .option('--batch-window <s>', `Batch window in seconds, a whole number from 0 to 300: ${BATCHING_NOTE}`)
     .option('--field-mapping <json>', 'JSON array of field mappings for warehouse/queue types')
     .option('--static-ip', 'Enable static IP delivery (Pro+)')
     .option('--no-static-ip', 'Disable static IP delivery')
