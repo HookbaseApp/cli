@@ -2218,14 +2218,43 @@ export async function testTransform(data: {
 // Filters
 // ============================================================================
 
+/**
+ * A saved filter as api/src/routes/filters.ts returns it (camelCase, real booleans). Its conditions
+ * read the event payload only: a `headers.x` field reads a payload field named `headers`.
+ */
 export interface Filter {
   id: string;
   name: string;
+  slug?: string;
+  description?: string | null;
   logic: 'AND' | 'OR';
-  conditions: FilterCondition[];
-  is_active: number;
-  route_count?: number;
-  created_at?: string;
+  /**
+   * GET (list and detail) sends the conditions as JSON text (fn_filter_get returns
+   * conditions::text); the create reply sends the array. Read them with filterConditionsOf().
+   */
+  conditions: FilterCondition[] | string;
+  /**
+   * false: routes that use the filter by filterId (without inline conditions) don't apply it, and
+   * forward every event that passes their schema (0164). null or absent counts as on.
+   */
+  isActive?: boolean | null;
+  createdAt?: string;
+  updatedAt?: string;
+}
+
+/** A filter's conditions as an array, whichever form the response used ([] when unreadable). */
+export function filterConditionsOf(filter: Pick<Filter, 'conditions'>): FilterCondition[] {
+  const raw = filter.conditions;
+  let value: unknown = raw;
+  if (typeof raw === 'string') {
+    try { value = JSON.parse(raw); } catch { value = []; }
+  }
+  return Array.isArray(value) ? (value as FilterCondition[]) : [];
+}
+
+/** Whether a filter is on. Only an explicit false is off, as the route loaders read it (0164). */
+export function isFilterActive(filter: Pick<Filter, 'isActive'>): boolean {
+  return filter.isActive !== false;
 }
 
 export async function getFilters(): Promise<ApiResponse<{ filters: Filter[] }>> {
@@ -2239,29 +2268,39 @@ export async function getFilter(filterId: string): Promise<ApiResponse<{ filter:
 
 export async function createFilter(data: {
   name: string;
+  description?: string;
   logic: 'AND' | 'OR';
   conditions: FilterCondition[];
 }): Promise<ApiResponse<{ filter: Filter }>> {
-
-  return request<{ filter: Filter }>('POST', `/api/filters`, data);
+  // A filter is always created on: POST refuses isActive false, so it is never sent.
+  const body: Record<string, unknown> = { name: data.name, logic: data.logic, conditions: data.conditions };
+  if (data.description !== undefined) body.description = data.description;
+  return request<{ filter: Filter }>('POST', `/api/filters`, body);
 }
 
+export interface UpdateFilterInput {
+  name?: string;
+  /** '' clears it. */
+  description?: string;
+  logic?: 'AND' | 'OR';
+  /** Replaces every condition. */
+  conditions?: FilterCondition[];
+  /** true re-checks the saved conditions (unless conditions are sent too); false is never refused. */
+  isActive?: boolean;
+}
+
+/** PATCH /filters/:id takes camelCase fields and answers { success: true }, not the filter. */
 export async function updateFilter(
   filterId: string,
-  data: {
-    name?: string;
-    logic?: 'AND' | 'OR';
-    conditions?: FilterCondition[];
-    isActive?: boolean;
-  }
-): Promise<ApiResponse<{ filter: Filter }>> {
-
-  return request<{ filter: Filter }>('PATCH', `/api/filters/${filterId}`, {
-    name: data.name,
-    logic: data.logic,
-    conditions: data.conditions,
-    is_active: data.isActive,
-  });
+  data: UpdateFilterInput
+): Promise<ApiResponse<{ success: boolean }>> {
+  const body: Record<string, unknown> = {};
+  if (data.name !== undefined) body.name = data.name;
+  if (data.description !== undefined) body.description = data.description;
+  if (data.logic !== undefined) body.logic = data.logic;
+  if (data.conditions !== undefined) body.conditions = data.conditions;
+  if (data.isActive !== undefined) body.isActive = data.isActive;
+  return request<{ success: boolean }>('PATCH', `/api/filters/${filterId}`, body);
 }
 
 export async function deleteFilter(filterId: string): Promise<ApiResponse<{ success: boolean }>> {
@@ -2269,13 +2308,19 @@ export async function deleteFilter(filterId: string): Promise<ApiResponse<{ succ
   return request<{ success: boolean }>('DELETE', `/api/filters/${filterId}`);
 }
 
+export interface FilterTestResult {
+  matches: boolean;
+  logic: 'AND' | 'OR';
+  results: Array<{ field: string; operator: string; value?: string; fieldValue: unknown; passed: boolean }>;
+}
+
 export async function testFilter(data: {
   logic: 'AND' | 'OR';
   conditions: FilterCondition[];
   payload: unknown;
-}): Promise<ApiResponse<{ matches: boolean; details?: unknown }>> {
+}): Promise<ApiResponse<FilterTestResult>> {
 
-  return request<{ matches: boolean; details?: unknown }>('POST', `/api/filters/test`, data);
+  return request<FilterTestResult>('POST', `/api/filters/test`, data);
 }
 
 // ============================================================================

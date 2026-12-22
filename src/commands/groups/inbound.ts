@@ -72,6 +72,7 @@ import {
   filtersListCommand,
   filtersCreateCommand,
   filtersGetCommand,
+  filtersUpdateCommand,
   filtersDeleteCommand,
 } from '../filters.js';
 import {
@@ -86,6 +87,11 @@ import {
   channelsRoutesUnlinkCommand,
   channelsDeleteCommand,
 } from '../notification-channels.js';
+
+/** Filter conditions read the payload only (api ingest/route-evaluation.ts getNestedValue). */
+const FILTER_CONDITION_HELP =
+  'Condition "field:operator:value" on a payload field, e.g. data.object.status:equals:paid (repeatable). ' +
+  'Conditions read the payload only, not request headers: headers.x reads a payload field named headers';
 
 export function registerSourcesCommands(parent: Command): Command {
   const sources = parent
@@ -789,7 +795,7 @@ export function registerFiltersCommands(parent: Command): Command {
     .description('Create a filter')
     .option('-n, --name <name>', 'Filter name')
     .option('--logic <logic>', 'Combine conditions with AND or OR', 'AND')
-    .option('--condition <spec>', 'Condition "field:operator:value" (repeatable)', (v: string, prev: string[] = []) => prev.concat(v), [])
+    .option('--condition <spec>', FILTER_CONDITION_HELP, (v: string, prev: string[] = []) => prev.concat(v), [])
     .option('-d, --description <text>', 'Description')
     .option('--json', 'Output as JSON')
     .option('--xml', 'Output as XML')
@@ -804,6 +810,20 @@ export function registerFiltersCommands(parent: Command): Command {
     .option('--xml', 'Output as XML')
     .option('--yaml', 'Output as YAML')
     .action(filtersGetCommand);
+
+  filters
+    .command('update <filterId>')
+    .description('Update a filter, or turn it on or off (accepts ID or slug)')
+    .option('-n, --name <name>', 'New name')
+    .option('-d, --description <text>', 'New description ("" clears it)')
+    .option('--logic <logic>', 'Combine conditions with AND or OR')
+    .option('--condition <spec>', `${FILTER_CONDITION_HELP}. Replaces all of the filter's conditions`, (v: string, prev: string[] = []) => prev.concat(v), [])
+    .option('--active', 'Turn the filter on: routes that use it apply its conditions again (the saved conditions are checked first, unless --condition is given)')
+    .option('--inactive', 'Turn the filter off: routes that use it by filter id forward every event that passes their schema (routes with inline conditions are unaffected)')
+    .option('--json', 'Output as JSON')
+    .option('--xml', 'Output as XML')
+    .option('--yaml', 'Output as YAML')
+    .action(filtersUpdateCommand);
 
   filters
     .command('delete <filterId>')

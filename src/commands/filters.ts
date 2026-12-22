@@ -17,19 +17,42 @@ const FILTER_OPERATORS = [
   'exists', 'not_exists', 'greater_than', 'less_than', 'regex',
 ] as const;
 
-/** Parse a "field:operator:value" flag into a FilterCondition. */
-function parseConditionFlag(raw: string): api.FilterCondition | null {
+/** What turning a filter off does (api/src/routes/filters.ts PATCH, migration 0164). */
+export const FILTER_OFF_EFFECT =
+  'Routes that use it by filter id now forward every event that passes their schema. Routes with inline conditions are unaffected.';
+
+/**
+ * Parse a "field:operator:value" flag into a FilterCondition, or an error. A bad condition is an
+ * error, never skipped: a filter saved without one of its conditions lets through events it was
+ * meant to stop.
+ */
+export function parseConditionFlag(raw: string): { ok: true; condition: api.FilterCondition } | { ok: false; error: string } {
   const i1 = raw.indexOf(':');
-  if (i1 === -1) { logger.warn(`Ignoring malformed --condition "${raw}" (expected field:operator:value)`); return null; }
+  if (i1 === -1) return { ok: false, error: `--condition "${raw}" must be field:operator:value` };
   const i2 = raw.indexOf(':', i1 + 1);
   const field = raw.slice(0, i1).trim();
   const operator = (i2 === -1 ? raw.slice(i1 + 1) : raw.slice(i1 + 1, i2)).trim();
   const value = i2 === -1 ? undefined : raw.slice(i2 + 1);
-  if (!field || !(FILTER_OPERATORS as readonly string[]).includes(operator)) {
-    logger.warn(`Ignoring --condition "${raw}" (operator must be one of: ${FILTER_OPERATORS.join(', ')})`);
-    return null;
+  if (!field) return { ok: false, error: `--condition "${raw}" has no field (expected field:operator:value)` };
+  if (!(FILTER_OPERATORS as readonly string[]).includes(operator)) {
+    return { ok: false, error: `--condition "${raw}": operator must be one of ${FILTER_OPERATORS.join(', ')}` };
   }
-  return { field, operator: operator as api.FilterCondition['operator'], value };
+  return { ok: true, condition: { field, operator: operator as api.FilterCondition['operator'], value } };
+}
+
+/** Every --condition flag, or the first error. */
+function parseConditionFlags(values: string[]): { ok: true; conditions: api.FilterCondition[] } | { ok: false; error: string } {
+  const conditions: api.FilterCondition[] = [];
+  for (const raw of values) {
+    const parsed = parseConditionFlag(raw);
+    if (!parsed.ok) return parsed;
+    conditions.push(parsed.condition);
+  }
+  return { ok: true, conditions };
+}
+
+function statusLabel(f: api.Filter): string {
+  return api.isFilterActive(f) ? logger.green('active') : logger.dimText('inactive');
 }
 
 export async function filtersListCommand(options: { json?: boolean; xml?: boolean; yaml?: boolean }): Promise<void> {
@@ -38,17 +61,18 @@ export async function filtersListCommand(options: { json?: boolean; xml?: boolea
   const result = await api.getFilters();
   if (result.error) { spinner.fail('Failed to fetch filters'); logger.error(result.error); return; }
   spinner.stop();
-  const filters = (result.data?.filters || []) as any[];
+  const filters = result.data?.filters || [];
   if (options.json || options.xml || options.yaml) { console.log(formatOutput(filters, options.xml, options.yaml)); return; }
   if (filters.length === 0) { logger.info('No filters found'); logger.dim('Create one with "hookbase filters create"'); return; }
+  // No Routes column: GET /filters does not return a route count, so it always read 0.
   logger.table(
-    ['ID', 'Name', 'Logic', 'Conditions', 'Routes'],
+    ['ID', 'Name', 'Status', 'Logic', 'Conditions'],
     filters.map((f) => [
       f.id,
       f.name,
+      statusLabel(f),
       f.logic || 'AND',
-      String((f.conditions || []).length),
-      String(f.route_count ?? f.routeCount ?? 0),
+      String(api.filterConditionsOf(f).length),
     ]),
   );
 }
@@ -71,7 +95,9 @@ export async function filtersCreateCommand(options: {
 
   let conditions: api.FilterCondition[] = [];
   if (options.condition && options.condition.length > 0) {
-    conditions = options.condition.map(parseConditionFlag).filter((c): c is api.FilterCondition => c !== null);
+    const parsed = parseConditionFlags(options.condition);
+    if (!parsed.ok) { logger.error(parsed.error); return; }
+    conditions = parsed.conditions;
   }
 
   try {
@@ -92,7 +118,7 @@ export async function filtersCreateCommand(options: {
   if (conditions.length === 0) { logger.error('At least one condition is required'); return; }
 
   const spinner = logger.spinner('Creating filter...');
-  const result = await api.createFilter({ name: name!, logic, conditions });
+  const result = await api.createFilter({ name: name!, description: options.description, logic, conditions });
   if (result.error) { spinner.fail('Failed to create filter'); logger.error(result.error); return; }
   spinner.succeed('Filter created');
   if (options.json || options.xml || options.yaml) { console.log(formatOutput(result.data?.filter, options.xml, options.yaml)); return; }
@@ -106,21 +132,95 @@ export async function filtersGetCommand(filterId: string, options: { json?: bool
   const result = await api.getFilter(filterId);
   if (result.error) { spinner.fail('Failed to fetch filter'); logger.error(result.error); return; }
   spinner.stop();
-  const f = result.data?.filter as any;
+  const f = result.data?.filter;
   if (options.json || options.xml || options.yaml) { console.log(formatOutput(f, options.xml, options.yaml)); return; }
   if (!f) { logger.error('Filter not found'); return; }
   logger.log('');
   logger.log(logger.bold('Filter Details'));
   logger.log('');
-  logger.log(`ID:    ${f.id}`);
-  logger.log(`Name:  ${f.name}`);
-  logger.log(`Logic: ${f.logic || 'AND'}`);
+  logger.log(`ID:          ${f.id}`);
+  logger.log(`Name:        ${f.name}`);
+  if (f.description) logger.log(`Description: ${f.description}`);
+  logger.log(`Status:      ${statusLabel(f)}`);
+  logger.log(`Logic:       ${f.logic || 'AND'}`);
+  if (!api.isFilterActive(f)) logger.dim(`Off: ${FILTER_OFF_EFFECT} Turn it on with "hookbase filters update ${f.id} --active".`);
   logger.log('');
-  logger.log('Conditions:');
-  for (const c of (f.conditions || [])) {
+  logger.log('Conditions (on the payload):');
+  for (const c of api.filterConditionsOf(f)) {
     logger.log(`  ${c.field} ${c.operator}${c.value !== undefined ? ` ${c.value}` : ''}`);
   }
   logger.log('');
+}
+
+/** The API's answer to turning a filter on whose saved conditions fail today's checks, with what to do. */
+function updateErrorMessage(result: { error?: string; code?: string }, activating: boolean, sentConditions: boolean): string {
+  const message = result.error ?? 'Update failed';
+  if (activating && !sentConditions && (result.code === 'REGEX_UNSAFE' || /saved conditions/.test(message))) {
+    return `${message}. Pass new conditions with --condition along with --active.`;
+  }
+  return message;
+}
+
+export async function filtersUpdateCommand(
+  filterId: string,
+  options: {
+    name?: string;
+    description?: string;
+    logic?: string;
+    condition?: string[];
+    active?: boolean;
+    inactive?: boolean;
+    json?: boolean;
+    xml?: boolean;
+    yaml?: boolean;
+  },
+): Promise<void> {
+  requireAuth();
+
+  if (options.active && options.inactive) { logger.error('Use either --active or --inactive, not both.'); return; }
+
+  const update: api.UpdateFilterInput = {};
+  if (options.name !== undefined) {
+    if (!options.name.trim()) { logger.error('--name can\'t be empty'); return; }
+    update.name = options.name;
+  }
+  if (options.description !== undefined) update.description = options.description;
+  if (options.logic !== undefined) {
+    const logic = options.logic.toUpperCase();
+    if (logic !== 'AND' && logic !== 'OR') { logger.error('--logic must be AND or OR'); return; }
+    update.logic = logic;
+  }
+  if (options.condition && options.condition.length > 0) {
+    const parsed = parseConditionFlags(options.condition);
+    if (!parsed.ok) { logger.error(parsed.error); return; }
+    update.conditions = parsed.conditions;
+  }
+  if (options.active) update.isActive = true;
+  if (options.inactive) update.isActive = false;
+
+  if (Object.keys(update).length === 0) {
+    logger.error('No updates specified. Use --name, --description, --logic, --condition, --active or --inactive');
+    return;
+  }
+
+  const spinner = logger.spinner('Updating filter...');
+  const result = await api.updateFilter(filterId, update);
+  if (result.error) {
+    spinner.fail('Failed to update filter');
+    logger.error(updateErrorMessage(result, update.isActive === true, update.conditions !== undefined));
+    return;
+  }
+  spinner.succeed(update.isActive === true ? 'Filter turned on' : update.isActive === false ? 'Filter turned off' : 'Filter updated');
+
+  if (options.json || options.xml || options.yaml) {
+    // PATCH answers { success: true }; print the updated filter, as `destinations update` does.
+    const updated = await api.getFilter(filterId);
+    console.log(formatOutput(updated.data?.filter ?? result.data, options.xml, options.yaml));
+    return;
+  }
+  if (update.conditions) logger.dim(`Conditions replaced (${update.conditions.length}).`);
+  if (update.isActive === false) logger.warn(FILTER_OFF_EFFECT);
+  if (update.isActive === true) logger.dim('Routes that use it by filter id apply its conditions again.');
 }
 
 export async function filtersDeleteCommand(filterId: string, options: { yes?: boolean; json?: boolean; xml?: boolean; yaml?: boolean }): Promise<void> {
