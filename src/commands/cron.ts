@@ -5,6 +5,8 @@ import * as logger from '../lib/logger.js';
 
 import { requireAuth } from '../lib/requireAuth.js';
 import { formatOutput } from '../lib/output.js';
+import { cronExecutionTone, skippedRunReason, skippedRunReasons, summarizeCronExecutions } from '../lib/cronStatus.js';
+import { sanitizeTerminalText, truncateText } from '../lib/shadow.js';
 
 /** Helper to check if an error is a prompt cancellation (Ctrl+C) */
 function isPromptCancelled(error: unknown): boolean {
@@ -650,6 +652,9 @@ function getStatusDisplay(status: string): string {
       return logger.red('failed');
     case 'pending':
       return logger.yellow('pending');
+    // Refused at the monthly event quota and not sent: neither a success nor a failure.
+    case 'skipped':
+      return logger.dimText('skipped');
     default:
       return status;
   }
@@ -706,15 +711,22 @@ export async function cronHistoryCommand(
     })
   );
 
-  // Show summary stats
-  const successCount = executions.filter((e: any) => e.status === 'success').length;
-  const failedCount = executions.filter((e: any) => e.status === 'failed').length;
-  const execsWithLatency = executions.filter((e: any) => e.latency_ms ?? e.latencyMs);
-  const avgLatency = execsWithLatency.reduce((sum: number, e: any) => sum + (e.latency_ms ?? e.latencyMs ?? 0), 0) / (execsWithLatency.length || 1);
+  // Why the skipped runs were not sent: one line per reason, since a page usually holds one.
+  const skippedReasons = skippedRunReasons(executions);
+  if (skippedReasons.length > 0) {
+    logger.log('');
+    for (const { reason, count } of skippedReasons) {
+      logger.log(`${count} skipped ${count === 1 ? 'run was' : 'runs were'} not sent: ${reason}`);
+    }
+  }
+
+  // Show summary stats. A skipped run is neither a success nor a failure, and has no latency.
+  const summary = summarizeCronExecutions(executions);
+  const skippedPart = summary.skipped > 0 ? `, Skipped: ${summary.skipped}` : '';
 
   logger.log('');
   logger.dim(`Showing ${executions.length} execution(s)`);
-  logger.dim(`Success: ${successCount}, Failed: ${failedCount}, Avg Latency: ${Math.round(avgLatency) || 0}ms`);
+  logger.dim(`Success: ${summary.success}, Failed: ${summary.failed}${skippedPart}, Avg Latency: ${summary.avgLatencyMs}ms`);
 }
 
 export async function cronEnableCommand(
@@ -1002,32 +1014,62 @@ export async function cronFollowCommand(options: {
   await new Promise(() => {});
 }
 
-function printExecution(exec: any, jobName?: string): void {
+/**
+ * Visible widths of the `cron follow` job name, status and HTTP columns: the name as it always
+ * was, SUCCESS, and a 3-digit code.
+ */
+const FOLLOW_JOB_NAME_WIDTH = 20;
+const FOLLOW_STATUS_WIDTH = 7;
+const FOLLOW_HTTP_WIDTH = 3;
+
+/** One line per execution for `cron follow` (alias `watch`), plus its error or skip reason. */
+export function printExecution(exec: any, jobName?: string): void {
   const startedAt = exec.started_at || exec.startedAt;
-  const timestamp = new Date(startedAt).toLocaleTimeString();
-  const status = exec.status === 'success'
-    ? logger.green('SUCCESS')
-    : exec.status === 'failed'
-    ? logger.red('FAILED')
-    : logger.yellow('PENDING');
+  // A 2-digit hour, so the time is as wide at 9:59 as at 10:00 (a 12-hour locale drops the zero).
+  const timestamp = new Date(startedAt).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+  // Following every job prints each run under its job's name: cut to the column like the status,
+  // and terminal-safe, since it is the job owner's text.
+  const name = jobName
+    ? truncateText(sanitizeTerminalText(jobName), FOLLOW_JOB_NAME_WIDTH).padEnd(FOLLOW_JOB_NAME_WIDTH)
+    : '';
+  // Each column is padded before it is coloured, so it takes the same width whatever the colour's
+  // escape codes add, and with or without a colour at all.
+  const tone = cronExecutionTone(exec.status);
+  const status = tone === 'success'
+    ? logger.green('SUCCESS'.padEnd(FOLLOW_STATUS_WIDTH))
+    : tone === 'failure'
+    ? logger.red('FAILED'.padEnd(FOLLOW_STATUS_WIDTH))
+    : tone === 'in_progress'
+    ? logger.yellow('PENDING'.padEnd(FOLLOW_STATUS_WIDTH))
+    // 'skipped' (refused at the monthly event quota, not sent), or a status added later, cut to
+    // the column so the columns after it stay in place.
+    : logger.dimText(
+        truncateText((sanitizeTerminalText(exec.status) || 'unknown').toUpperCase(), FOLLOW_STATUS_WIDTH)
+          .padEnd(FOLLOW_STATUS_WIDTH),
+      );
 
   const respStatus = exec.response_status ?? exec.responseStatus;
   const httpStatus = respStatus
     ? (respStatus >= 200 && respStatus < 300
-        ? logger.green(String(respStatus))
-        : logger.red(String(respStatus)))
-    : '-';
+        ? logger.green(String(respStatus).padEnd(FOLLOW_HTTP_WIDTH))
+        : logger.red(String(respStatus).padEnd(FOLLOW_HTTP_WIDTH)))
+    // No response: a run in flight, one that got no answer, or one skipped and never sent.
+    : '-'.padEnd(FOLLOW_HTTP_WIDTH);
 
   const latency = (exec.latency_ms ?? exec.latencyMs) ? `${exec.latency_ms ?? exec.latencyMs}ms` : '-';
 
   logger.log(
     `${logger.dimText(timestamp)} ` +
-    `${jobName ? logger.cyan(jobName.padEnd(20)) + ' ' : ''}` +
-    `${status.padEnd(17)} ` +
-    `HTTP ${httpStatus.padEnd(12)} ` +
+    `${name ? logger.cyan(name) + ' ' : ''}` +
+    `${status} ` +
+    `HTTP ${httpStatus} ` +
     `${logger.dimText(latency)}`
   );
 
+  if (exec.status === 'skipped') {
+    logger.log(`  ${logger.dimText('Reason:')} ${skippedRunReason(exec)}`);
+    return;
+  }
   const errorMsg = exec.error_message || exec.errorMessage;
   if (errorMsg) {
     logger.log(`  ${logger.red('Error:')} ${errorMsg}`);
