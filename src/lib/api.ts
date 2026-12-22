@@ -2205,13 +2205,54 @@ export async function deleteTransform(transformId: string): Promise<ApiResponse<
   return request<{ success: boolean }>('DELETE', `/api/transforms/${transformId}`);
 }
 
-export async function testTransform(data: {
-  type: string;
-  expression: string;
-  payload: unknown;
-}): Promise<ApiResponse<{ result: unknown; error?: string }>> {
+/**
+ * The only request headers a delivery's transform sees (api/src/ingest/tracked-headers.ts), so the
+ * only ones POST /transforms/test passes on. It drops any other name and lists it in droppedHeaders.
+ */
+export const TRANSFORM_HEADERS = [
+  'content-type', 'user-agent', 'x-github-event', 'x-gitlab-event', 'stripe-signature', 'x-hookbase-hop',
+] as const;
 
-  return request<{ result: unknown; error?: string }>('POST', `/api/transforms/test`, data);
+/** The most headers POST /transforms/test takes (api/src/transforms/inboundHeaders.ts). */
+export const TRANSFORM_TEST_MAX_HEADERS = 100;
+
+/**
+ * The transform types that read the request headers (`headers` in JavaScript, TypeScript and
+ * Liquid, `$headers` in jq and JSONata). JMESPath, JSON Logic and XSLT see the payload only
+ * (api/src/transforms/inboundHeaders.ts HEADER_AWARE_TRANSFORM_TYPES).
+ */
+export const HEADER_AWARE_TRANSFORM_TYPES: readonly string[] = ['javascript', 'typescript', 'liquid', 'jq', 'jsonata'];
+
+/**
+ * POST /transforms/test's answer. A transform that doesn't compile or throws, and a bad `headers`
+ * value (code INVALID_HEADERS), are a 200 with success false; only the size caps (413) and the
+ * rate limit (429, 503) use an error status.
+ */
+export interface TransformTestResult {
+  success: boolean;
+  result?: unknown;
+  contentType?: string;
+  /** Header names the request gave that a delivery never has, lowercased. Absent when none. */
+  droppedHeaders?: string[];
+  error?: string;
+  code?: string;
+}
+
+/** Runs code against a sample payload; nothing is saved. Field names: api/src/routes/transforms.ts POST /test. */
+export async function testTransform(data: {
+  code: string;
+  payload: unknown;
+  transformType?: TransformType;
+  inputFormat?: 'json' | 'xml' | 'text';
+  outputFormat?: 'json' | 'xml' | 'text';
+  headers?: Record<string, string>;
+}): Promise<ApiResponse<TransformTestResult>> {
+  const body: Record<string, unknown> = { code: data.code, payload: data.payload };
+  if (data.transformType !== undefined) body.transformType = data.transformType;
+  if (data.inputFormat !== undefined) body.inputFormat = data.inputFormat;
+  if (data.outputFormat !== undefined) body.outputFormat = data.outputFormat;
+  if (data.headers !== undefined) body.headers = data.headers;
+  return request<TransformTestResult>('POST', `/api/transforms/test`, body);
 }
 
 // ============================================================================

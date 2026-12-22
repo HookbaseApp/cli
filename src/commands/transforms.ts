@@ -8,6 +8,7 @@ import { loadFeatures, ensureFeature } from '../lib/advanced.js';
 import { loadTransformEngines, transformEngineChoices, inferTransformTypeFromFile, engineUnavailableMessage } from '../lib/transformEngines.js';
 import { requireAuth } from '../lib/requireAuth.js';
 import { formatOutput } from '../lib/output.js';
+import { readJsonArg, readTextArg } from '../lib/parseJson.js';
 
 function isPromptCancelled(error: unknown): boolean {
   return error instanceof ExitPromptError ||
@@ -118,6 +119,145 @@ export async function transformsGetCommand(transformId: string, options: { json?
   logger.log('');
   logger.log('Code:');
   logger.log(t.code ?? t.expression ?? '(none)');
+  logger.log('');
+}
+
+/** An HTTP header name (RFC 9110 token). */
+const HEADER_NAME = /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/;
+
+/**
+ * Parse repeatable `-H "Name: Value"` flags into the test's `headers` object. Names are lowercased,
+ * as the API does, so a later flag for the same header replaces an earlier one.
+ */
+export function parseTransformHeaderFlags(values: string[] | undefined): { ok: true; headers: Record<string, string> } | { ok: false; error: string } {
+  const headers: Record<string, string> = {};
+  for (const raw of values ?? []) {
+    const colon = raw.indexOf(':');
+    const name = colon > 0 ? raw.slice(0, colon).trim() : '';
+    if (!name || !HEADER_NAME.test(name)) {
+      return { ok: false, error: `--header "${raw}" must be "Name: Value", e.g. "X-GitHub-Event: push"` };
+    }
+    headers[name.toLowerCase()] = raw.slice(colon + 1).trim();
+  }
+  if (Object.keys(headers).length > api.TRANSFORM_TEST_MAX_HEADERS) {
+    return { ok: false, error: `At most ${api.TRANSFORM_TEST_MAX_HEADERS} --header flags` };
+  }
+  return { ok: true, headers };
+}
+
+const TRANSFORM_HEADER_LIST = api.TRANSFORM_HEADERS.join(', ');
+
+/** Why a test could not run (HTTP errors) or what the transform reported (success false). */
+function transformTestErrorMessage(res: { error?: string; code?: string; retryAfter?: number }): string {
+  const unavailable = engineUnavailableMessage(res);
+  if (unavailable) return unavailable;
+  switch (res.code) {
+    case 'INVALID_HEADERS':
+      return `${res.error ?? 'Invalid headers'} (at most ${api.TRANSFORM_TEST_MAX_HEADERS}).`;
+    case 'RATE_LIMITED':
+      return res.retryAfter !== undefined
+        ? `Too many transform tests (60 a minute per organization). Try again in ${res.retryAfter}s.`
+        : (res.error ?? 'Too many transform tests.');
+    case 'TEST_PAYLOAD_TOO_LARGE':
+      return `${res.error ?? 'The payload is too large.'} The limit is 1 MiB.`;
+    default:
+      return res.error ?? 'Transform failed';
+  }
+}
+
+export async function transformsTestCommand(
+  transformId: string | undefined,
+  options: {
+    code?: string;
+    file?: string;
+    type?: string;
+    payload?: string;
+    header?: string[];
+    json?: boolean;
+    xml?: boolean;
+    yaml?: boolean;
+  },
+): Promise<void> {
+  requireAuth();
+  const structured = !!(options.json || options.xml || options.yaml);
+  const fail = (message: string) => { logger.error(message); process.exitCode = 1; };
+
+  const inline = options.code !== undefined || options.file !== undefined;
+  if (transformId && inline) { fail('Give a saved transform or --code/--file, not both.'); return; }
+  if (!transformId && !inline) { fail('Give a saved transform (id or slug), or the code with --code or --file.'); return; }
+  if (options.code !== undefined && options.file !== undefined) { fail('Use either --code or --file, not both.'); return; }
+  if (transformId && options.type !== undefined) { fail('--type applies to --code/--file; a saved transform runs as its own type.'); return; }
+  if (options.payload === undefined) { fail('--payload is required: inline JSON or @file (raw text for an xml or text transform).'); return; }
+
+  const headers = parseTransformHeaderFlags(options.header);
+  if (!headers.ok) { fail(headers.error); return; }
+
+  let code: string;
+  let transformType: string;
+  let inputFormat: string | undefined;
+  let outputFormat: string | undefined;
+  if (transformId) {
+    const saved = await api.getTransform(transformId);
+    if (saved.error || !saved.data?.transform) { fail(saved.error || 'Transform not found'); return; }
+    const t = saved.data.transform as unknown as { code?: string; expression?: string; transformType?: string; type?: string; inputFormat?: string; outputFormat?: string };
+    code = t.code ?? t.expression ?? '';
+    transformType = t.transformType ?? t.type ?? 'jsonata';
+    inputFormat = t.inputFormat;
+    outputFormat = t.outputFormat;
+  } else {
+    if (options.file !== undefined) {
+      try { code = readFileSync(options.file, 'utf8'); }
+      catch (e) { fail(`Could not read --file: ${(e as Error).message}`); return; }
+    } else {
+      code = options.code!;
+    }
+    transformType = options.type ?? (options.file !== undefined ? inferTransformTypeFromFile(options.file) : undefined) ?? 'jsonata';
+  }
+  if (!code) { fail('The transform has no code.'); return; }
+
+  // An xml or text transform reads the raw body: the API passes a string payload through as is.
+  let payload: unknown;
+  if (inputFormat === 'xml' || inputFormat === 'text') {
+    const read = readTextArg(options.payload, '--payload');
+    if (!read.ok) { fail(read.error); return; }
+    payload = read.value;
+  } else {
+    const read = readJsonArg(options.payload, '--payload');
+    if (!read.ok) { fail(read.error); return; }
+    payload = read.value;
+  }
+
+  const headerCount = Object.keys(headers.headers).length;
+  const spinner = logger.spinner('Running transform...');
+  const result = await api.testTransform({
+    code,
+    payload,
+    transformType: transformType as api.TransformType,
+    inputFormat: inputFormat as 'json' | 'xml' | 'text' | undefined,
+    outputFormat: outputFormat as 'json' | 'xml' | 'text' | undefined,
+    ...(headerCount > 0 ? { headers: headers.headers } : {}),
+  });
+  if (result.error) { spinner.fail('Transform test failed'); fail(transformTestErrorMessage(result)); return; }
+
+  const data = result.data!;
+  if (data.success) spinner.succeed('Transform ran');
+  else { spinner.fail('Transform failed'); process.exitCode = 1; }
+
+  if (structured) { console.log(formatOutput(data, options.xml, options.yaml)); return; }
+
+  if (!data.success) logger.error(transformTestErrorMessage(data));
+  if (data.droppedHeaders && data.droppedHeaders.length > 0) {
+    logger.warn(`Not passed to the transform: ${data.droppedHeaders.join(', ')}. A delivery's transform sees only ${TRANSFORM_HEADER_LIST}.`);
+  }
+  if (headerCount > 0 && !api.HEADER_AWARE_TRANSFORM_TYPES.includes(transformType)) {
+    logger.dim(`A ${transformType} transform reads the payload only, so the headers make no difference to it.`);
+  }
+  if (!data.success) return;
+
+  logger.log('');
+  logger.log(logger.bold(`Output${data.contentType ? ` (${data.contentType})` : ''}:`));
+  if (data.result === undefined) logger.dim('(no output)');
+  else logger.log(typeof data.result === 'string' ? data.result : JSON.stringify(data.result, null, 2));
   logger.log('');
 }
 

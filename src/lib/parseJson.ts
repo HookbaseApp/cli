@@ -51,28 +51,41 @@ export function jsonErrorLocation(err: unknown, text: string): string {
  * that names the flag and where the JSON broke, never the input itself.
  */
 export function readJsonArg(raw: string, flag: string): { ok: true; value: unknown } | { ok: false; error: string } {
-  const trimmed = raw.trim();
-  let text = trimmed;
-  let where = '';
-  if (trimmed.startsWith('@') && trimmed.length > 1) {
-    const shown = trimmed.slice(1);
-    const path = expandHome(shown);
-    try {
-      const { size } = statSync(path);
-      if (size > MAX_JSON_FILE_BYTES) {
-        return { ok: false, error: `${flag}: ${shown} is ${size} bytes; the limit is ${MAX_JSON_FILE_BYTES} (1 MB)` };
-      }
-      text = readFileSync(path, 'utf8');
-    } catch (err) {
-      const code = (err as NodeJS.ErrnoException | undefined)?.code;
-      return { ok: false, error: `${flag}: cannot read ${shown}${code ? ` (${code})` : ''}` };
-    }
-    where = ` in ${shown}`;
-  }
+  const read = readArgText(raw.trim(), flag);
+  if (!read.ok) return read;
+  const { text, file } = read;
   try {
     return { ok: true, value: JSON.parse(text) };
   } catch (err) {
-    return { ok: false, error: `${flag}: invalid JSON${where} (${jsonErrorLocation(err, text)})` };
+    return { ok: false, error: `${flag}: invalid JSON${file ? ` in ${file}` : ''} (${jsonErrorLocation(err, text)})` };
+  }
+}
+
+/**
+ * Read a flag value that is inline text or `@path` to a file, as is (an XML or plain-text
+ * payload). Same 1 MB cap and `~` expansion as readJsonArg; the text is not trimmed.
+ */
+export function readTextArg(raw: string, flag: string): { ok: true; value: string } | { ok: false; error: string } {
+  const trimmed = raw.trim();
+  if (!trimmed.startsWith('@')) return { ok: true, value: raw };
+  const read = readArgText(trimmed, flag);
+  return read.ok ? { ok: true, value: read.text } : read;
+}
+
+/** The text of `value`, or of the file `@path` names (`file` is that path as given). */
+function readArgText(value: string, flag: string): { ok: true; text: string; file?: string } | { ok: false; error: string } {
+  if (!(value.startsWith('@') && value.length > 1)) return { ok: true, text: value };
+  const shown = value.slice(1).trim();
+  const path = expandHome(shown);
+  try {
+    const { size } = statSync(path);
+    if (size > MAX_JSON_FILE_BYTES) {
+      return { ok: false, error: `${flag}: ${shown} is ${size} bytes; the limit is ${MAX_JSON_FILE_BYTES} (1 MB)` };
+    }
+    return { ok: true, text: readFileSync(path, 'utf8'), file: shown };
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | undefined)?.code;
+    return { ok: false, error: `${flag}: cannot read ${shown}${code ? ` (${code})` : ''}` };
   }
 }
 

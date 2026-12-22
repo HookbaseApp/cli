@@ -1,6 +1,6 @@
 import { Option } from 'commander';
 import type { Command } from 'commander';
-import { DELIVERY_STATUSES, CONNECTION_PROVIDERS, RECOVERY_ITEM_STATUSES } from '../../lib/api.js';
+import { DELIVERY_STATUSES, CONNECTION_PROVIDERS, RECOVERY_ITEM_STATUSES, TRANSFORM_HEADERS, TRANSFORM_TEST_MAX_HEADERS } from '../../lib/api.js';
 import {
   sourcesListCommand,
   sourcesCreateCommand,
@@ -58,6 +58,7 @@ import {
   transformsListCommand,
   transformsCreateCommand,
   transformsGetCommand,
+  transformsTestCommand,
   transformsDeleteCommand,
 } from '../transforms.js';
 import {
@@ -694,6 +695,19 @@ export function registerTransformsCommands(parent: Command): Command {
     .option('--xml', 'Output as XML')
     .option('--yaml', 'Output as YAML')
     .action(transformsGetCommand);
+
+  transforms
+    .command('test [transform]')
+    .description('Run a saved transform (ID or slug), or code from --code/--file, against a sample payload. Nothing is saved; 60 tests a minute per organization')
+    .option('-c, --code <code>', 'Transform code to test (inline), instead of a saved transform')
+    .option('-f, --file <path>', 'Read the code to test from a file, instead of a saved transform')
+    .option('-t, --type <type>', 'Type of --code/--file: jsonata|javascript|typescript|liquid|xslt|jmespath|jsonlogic|jq (inferred from the --file extension, else jsonata)')
+    .option('-p, --payload <json|@file>', 'Sample payload: JSON, or @file. For a saved xml or text transform, the raw body as is')
+    .option('-H, --header <name:value>', `Request header the transform reads, "Name: Value" (repeatable, max ${TRANSFORM_TEST_MAX_HEADERS}). Only ${TRANSFORM_HEADERS.join(', ')} reach it, as at delivery; any other is dropped and listed. JavaScript, TypeScript and Liquid read them as headers, jq and JSONata as $headers; JMESPath, JSON Logic and XSLT see the payload only`, (v: string, prev: string[] = []) => prev.concat(v), [])
+    .option('--json', 'Output as JSON')
+    .option('--xml', 'Output as XML')
+    .option('--yaml', 'Output as YAML')
+    .action(transformsTestCommand);
 
   transforms
     .command('delete <transformId>')
