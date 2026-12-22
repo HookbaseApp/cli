@@ -2527,7 +2527,8 @@ export interface CronExecution {
   id: string;
   organizationId: string;
   cronJobId: string;
-  status: 'pending' | 'success' | 'failed' | 'running';
+  /** 'skipped': refused at the monthly event quota and not sent; errorMessage says why. */
+  status: 'pending' | 'success' | 'failed' | 'running' | 'skipped';
   responseStatus?: number | null;
   responseBody?: string | null;
   responseHeaders?: string | null;

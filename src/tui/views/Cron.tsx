@@ -4,6 +4,7 @@ import TextInput from 'ink-text-input';
 import SelectInput from 'ink-select-input';
 import Spinner from 'ink-spinner';
 import * as api from '../../lib/api.js';
+import { cronExecutionInkColor, skippedRunReason } from '../../lib/cronStatus.js';
 
 interface CronViewProps {
   cronJobs: api.CronJob[];
@@ -415,11 +416,18 @@ function CronDetail({ jobId, jobs, onBack, onRefresh }: {
             executions.slice(0, 5).map(exec => (
               <Box key={exec.id}>
                 <Text dimColor>{formatLocalTime(exec.startedAt)} </Text>
-                <Text color={exec.status === 'success' ? 'green' : exec.status === 'failed' ? 'red' : 'yellow'}>
+                <Text color={cronExecutionInkColor(exec.status)}>
                   {exec.status.padEnd(7)}
                 </Text>
-                <Text dimColor> HTTP {exec.responseStatus || '-'} </Text>
-                <Text dimColor>{exec.latencyMs ? `${exec.latencyMs}ms` : ''}</Text>
+                {exec.status === 'skipped' ? (
+                  // Refused at the monthly event quota: not sent, so no HTTP status or latency.
+                  <Text dimColor wrap="truncate-end"> not sent: {skippedRunReason(exec)}</Text>
+                ) : (
+                  <>
+                    <Text dimColor> HTTP {exec.responseStatus || '-'} </Text>
+                    <Text dimColor>{exec.latencyMs ? `${exec.latencyMs}ms` : ''}</Text>
+                  </>
+                )}
               </Box>
             ))
           )}
