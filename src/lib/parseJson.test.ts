@@ -2,7 +2,7 @@ import { describe, it, expect, afterEach } from 'vitest';
 import { mkdtempSync, mkdirSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { parseJsonField, readJsonArg, isJsonObject, MAX_JSON_FILE_BYTES } from './parseJson.js';
+import { parseJsonField, readJsonArg, readTextArg, isJsonObject, MAX_JSON_FILE_BYTES } from './parseJson.js';
 
 describe('parseJsonField', () => {
   it('parses a valid JSON string', () => {
@@ -122,6 +122,27 @@ describe('readJsonArg', () => {
       const result = readJsonArg('@~/missing.json', '--config');
       expect(!result.ok && result.error).toBe('--config: cannot read ~/missing.json (ENOENT)');
     });
+  });
+});
+
+describe('readTextArg', () => {
+  it('returns inline text as is, untrimmed and unparsed', () => {
+    expect(readTextArg(' <a/>\n', '--payload')).toEqual({ ok: true, value: ' <a/>\n' });
+    expect(readTextArg('{not json', '--payload')).toEqual({ ok: true, value: '{not json' });
+  });
+
+  it('reads @file as is, with the same size cap as readJsonArg', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'hb-text-arg-'));
+    const file = join(dir, 'body.xml');
+    writeFileSync(file, '<order id="1"/>\n');
+    expect(readTextArg(`@${file}`, '--payload')).toEqual({ ok: true, value: '<order id="1"/>\n' });
+    const big = join(dir, 'big.txt');
+    writeFileSync(big, 'x'.repeat(MAX_JSON_FILE_BYTES + 1));
+    const res = readTextArg(`@${big}`, '--payload');
+    expect(res.ok).toBe(false);
+    if (!res.ok) expect(res.error).toMatch(/--payload: .*big\.txt is \d+ bytes; the limit is/);
+    const missing = readTextArg(`@${join(dir, 'nope.xml')}`, '--payload');
+    expect(missing).toEqual({ ok: false, error: `--payload: cannot read ${join(dir, 'nope.xml')} (ENOENT)` });
   });
 });
 

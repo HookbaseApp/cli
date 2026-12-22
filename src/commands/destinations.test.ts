@@ -284,3 +284,57 @@ describe('destinations update (bridge)', () => {
     expect(text()).toContain('apply only to bridge destinations (this one is http)');
   });
 });
+
+describe('destination number flags', () => {
+  it('parseWholeNumberFlag takes whole numbers in range and refuses the rest', () => {
+    expect(destinations.parseWholeNumberFlag('250', '--batch-size', 1, 1000)).toEqual({ ok: true, value: 250 });
+    expect(destinations.parseWholeNumberFlag(' 0 ', '--batch-window', 0, 300)).toEqual({ ok: true, value: 0 });
+    for (const bad of ['2.5', '10abc', '', ' ', '1e3', '0x10', '-1', '1001', 'NaN']) {
+      const res = destinations.parseWholeNumberFlag(bad, '--batch-size', 1, 1000);
+      expect(res.ok, bad).toBe(false);
+      if (!res.ok) expect(res.error).toBe(`--batch-size must be a whole number from 1 to 1000 (got "${bad}")`);
+    }
+  });
+
+  it('refuses a fractional --batch-size, --batch-window or --timeout before any call (parseInt used to send 2)', async () => {
+    await destinations.destinationsCreateCommand({ name: 'S3', type: 's3', config: '{"bucket":"b"}', batchSize: '2.5', yes: true });
+    await destinations.destinationsCreateCommand({ name: 'S3', type: 's3', config: '{"bucket":"b"}', batchWindow: '30.5', yes: true });
+    await destinations.destinationsCreateCommand({ name: 'H', url: 'https://example.test', timeout: '1500.7', yes: true });
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(text()).toContain('--batch-size must be a whole number from 1 to 1000 (got "2.5")');
+    expect(text()).toContain('--batch-window must be a whole number from 0 to 300 (got "30.5")');
+    expect(text()).toContain('--timeout must be a whole number from 1000 to 60000 (got "1500.7")');
+  });
+
+  it('refuses fractional throttle numbers', async () => {
+    await destinations.destinationsCreateCommand({ name: 'H', url: 'https://example.test', throttleMode: 'rate', throttleRate: '1.5', yes: true });
+    await destinations.destinationsCreateCommand({ name: 'H', url: 'https://example.test', throttleMode: 'concurrency', throttleConcurrency: '2.5', yes: true });
+    await destinations.destinationsCreateCommand({ name: 'H', url: 'https://example.test', throttleMode: 'rate', throttleRate: '10', throttleQueueLimit: '9.9', yes: true });
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(text()).toContain('--throttle-rate must be a whole number from 1 to 100000 (got "1.5")');
+    expect(text()).toContain('--throttle-concurrency must be a whole number from 1 to 1000 (got "2.5")');
+    expect(text()).toContain('--throttle-queue-limit must be a whole number from 1 to 100000 (got "9.9")');
+  });
+
+  it('sends whole numbers as numbers, and says batching does not use the batch settings', async () => {
+    fetchMock.mockResolvedValueOnce(respond(200, { destination: { id: 'dst_s3', name: 'S3', type: 's3' } }));
+    await destinations.destinationsCreateCommand({
+      name: 'S3', type: 's3', config: '{"bucket":"b"}', batchSize: '100', batchWindow: '0', yes: true,
+    });
+    expect(call().body).toMatchObject({ type: 's3', batchSize: 100, batchWindowSeconds: 0 });
+    expect(text()).toContain("--batch-size and --batch-window are stored, but batching doesn't use them");
+    expect(text()).toContain('at most 24 events');
+  });
+
+  it('the help says what the batch flags really do', async () => {
+    const { Command } = await import('commander');
+    const { registerDestinationsCommands } = await import('./groups/inbound.js');
+    const program = new Command();
+    registerDestinationsCommands(program);
+    const create = program.commands.find((c) => c.name() === 'destinations')!.commands.find((c) => c.name() === 'create')!;
+    const help = (long: string) => create.options.find((o) => o.long === long)!.description;
+    expect(help('--batch-size')).toMatch(/1 to 1000: stored, but batching doesn't use it: a storage file holds at most 24 events/);
+    expect(help('--batch-window')).toMatch(/0 to 300: stored, but batching doesn't use it/);
+    expect(help('--batch-size')).toContain('queue types send one message per delivery');
+  });
+});

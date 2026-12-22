@@ -138,6 +138,24 @@ Checked against `api/` origin/main as of 2026-11-12 (`sources.ts`, `destinations
 
 ---
 
+## I. Filters, transform test, destination numbers — 2026-12-22
+
+Checked against `api/` origin/main as of 2026-12-22 (`filters.ts` PATCH with `isActive` and
+migration 0164, `transforms.ts` POST `/test` with `headers`, `transforms/inboundHeaders.ts`,
+`ingest/tracked-headers.ts`, `destinations.ts`). Tests: `commands/filters.test.ts`,
+`commands/transforms.test.ts`, `commands/destinations.test.ts`, `lib/parseJson.test.ts`.
+
+| # | Sev | File | Problem | Fix |
+|---|-----|------|---------|-----|
+| I1 | MED | `lib/api.ts` `updateFilter` | Sent `is_active`, which PATCH `/filters/:id` ignores (it reads camelCase `isActive`, a boolean), and was typed as returning `{ filter }`; PATCH answers `{ success: true }`. Nothing called it, and there was no `filters update`, so a filter could not be turned off from the CLI. | Sends camelCase `name`/`description`/`logic`/`conditions`/`isActive`, only the fields given; typed `{ success }`. New `filters update <id>` with `--active`/`--inactive`, `--name`, `--description`, `--logic` and `--condition` (replaces all conditions); `--json` re-reads the filter. A refused `--active` (saved conditions fail today's checks) says to send new conditions with it. `Filter` is the camelCase API row (`isActive?: boolean`, not `is_active: number`). |
+| I2 | MED | `commands/filters.ts` list/get | `GET /filters` and `/filters/:id` send `conditions` as JSON **text** (`fn_filter_get` returns `conditions::text`), so `filters get` printed one `undefined undefined` line per character and `filters list` counted characters. The Routes column read `route_count`/`routeCount`, which the API never returns, so it always said 0. Neither showed whether the filter was on. | `filterConditionsOf()` reads either form; list has a Status column (active/inactive) instead of Routes; get shows the status, the description and what being off means. Only an explicit `false` counts as off, as the route loaders read it. |
+| I3 | LOW | `commands/filters.ts` create | `-d/--description` was accepted and never sent. A malformed `--condition` was skipped with a warning, so the filter was saved without it and let through events it was meant to stop. | Sends `description`; a malformed `--condition` is an error on create and update. `routes create/update --filter` warns when the filter is off, and the route wizard's filter picker marks one. |
+| I4 | LOW | `lib/api.ts` `testTransform` | Sent `{ type, expression, payload }`; the API reads `code`/`transformType` and answered `code is required`. It had no callers: the CLI had no way to test a transform. | Sends `code`, `payload`, `transformType`, `inputFormat`, `outputFormat` and `headers`, typed as `{ success, result, contentType, droppedHeaders, error, code }`. New `transforms test [transform]` for a saved transform or `--code`/`--file`, with `-H/--header "Name: Value"` (repeatable, max 100). The help names the six headers that reach a transform and the languages that read them; the output lists the API's `droppedHeaders`. A failed test sets exit code 1. |
+| I5 | LOW | `commands/destinations.ts` create, `groups/inbound.ts` | `--timeout`, `--batch-size`, `--batch-window` and the throttle numbers went through `parseInt`: `2.5` was sent as 2 and `10abc` as 10. The help said `--batch-size`/`--batch-window` set batching for warehouse/queue types; they are stored but change nothing (a storage file holds at most 24 events, a batch waits at most 30 s, queue types send one message per delivery). | `parseWholeNumberFlag()` refuses anything but a whole number in the API's range, naming the flag, before any call. The help and a note on create say what the batch settings do; the wizard no longer asks for a batch size. |
+| I6 | LOW | `groups/inbound.ts`, `commands/routes.ts` | Nothing said filter conditions read only the payload (a `headers.x` field reads a payload field named `headers`). No CLI help or example used `headers.*`. | The `--condition` help and the wizard's field prompt say conditions read the payload only. |
+
+---
+
 ## Rejected during verification (considered, not bugs)
 
 `api-keys create` scopes-not-array crash · `cron-groups --order` as string ·

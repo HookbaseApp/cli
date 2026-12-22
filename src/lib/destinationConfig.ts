@@ -4,6 +4,15 @@ import { parseJsonField, isJsonObject } from './parseJson.js';
 export const WAREHOUSE_TYPES = ['s3', 'r2', 'gcs', 'azure_blob'] as const;
 export const QUEUE_TYPES = ['sqs', 'eventbridge', 'servicebus', 'pubsub', 'oci_queue'] as const;
 
+/**
+ * What batchSize and batchWindowSeconds do: nothing yet. The API stores them, but a warehouse file
+ * holds at most 24 events and a batch waits at most 30 s whatever they say, and queue types send
+ * each delivery as its own message (docs: receive/guide/destinations "How Batching Works").
+ */
+export const BATCHING_DETAIL =
+  'a storage file holds at most 24 events and a batch waits at most 30 seconds, and queue types send one message per delivery';
+export const BATCHING_NOTE = `stored, but batching doesn't use it: ${BATCHING_DETAIL}`;
+
 export function isWarehouseType(type: string): boolean {
   return (WAREHOUSE_TYPES as readonly string[]).includes(type);
 }

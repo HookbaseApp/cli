@@ -34,7 +34,8 @@ function resolveOne(value: string, items: Array<{ id: string; name?: string; slu
 export async function promptFilterConditions(): Promise<api.FilterCondition[]> {
   const conditions: api.FilterCondition[] = [];
   for (;;) {
-    const field = await input({ message: 'Condition field path (blank to finish):' });
+    // Conditions read the payload only: "headers.x" reads a payload field named headers.
+    const field = await input({ message: 'Payload field path, e.g. data.object.status (blank to finish):' });
     if (!field.trim()) break;
     const operator = await select({
       message: 'Operator:',
@@ -155,7 +156,7 @@ async function runRouteAdvancedWizard(
   if (filterChoice === 'pick') {
     const items = (await api.getFilters()).data?.filters || [];
     if (items.length === 0) logger.dim('  No existing filters');
-    else routeData.filterId = await select({ message: 'Filter:', choices: items.map((f) => ({ name: f.name, value: f.id })) });
+    else routeData.filterId = await select({ message: 'Filter:', choices: items.map((f) => ({ name: api.isFilterActive(f) ? f.name : `${f.name} (off: the route forwards every event)`, value: f.id })) });
   } else if (filterChoice === 'create') {
     const conditions = await promptFilterConditions();
     if (conditions.length > 0) {
@@ -348,9 +349,14 @@ async function applyRouteAdvancedFlags(
     routeData.schemaId = id;
   }
   if (options.filter !== undefined) {
-    const id = resolveOne(options.filter, (await api.getFilters()).data?.filters || []);
+    const filters = (await api.getFilters()).data?.filters || [];
+    const id = resolveOne(options.filter, filters);
     if (!id) { logger.error(`Filter "${options.filter}" not found`); return false; }
     routeData.filterId = id;
+    const filter = filters.find((f) => f.id === id);
+    if (filter && !api.isFilterActive(filter)) {
+      logger.warn(`Filter "${options.filter}" is off: the route forwards every event that passes its schema until the filter is turned on ("hookbase filters update ${id} --active").`);
+    }
   }
   if (options.failover !== undefined) {
     if (!ensureFeature('failover', 'Failover destinations')) return false;
