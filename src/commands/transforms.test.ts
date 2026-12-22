@@ -90,6 +90,11 @@ describe('parseTransformHeaderFlags', () => {
     expect(transforms.parseTransformHeaderFlags(['X Event: push']).ok).toBe(false);
   });
 
+  it('does not echo a value given with the wrong separator (it can be a signature)', () => {
+    const res = transforms.parseTransformHeaderFlags(['stripe-signature=t=1700000000,v1=5257a869e7ecebeda32affa62cdca3fa51cad7e7']);
+    expect(res).toEqual({ ok: false, error: '--header "stripe-signature" must be "Name: Value", e.g. "X-GitHub-Event: push"' });
+  });
+
   it('refuses more than 100 headers', () => {
     const many = Array.from({ length: 101 }, (_, i) => `x-h${i}: v`);
     expect(transforms.parseTransformHeaderFlags(many)).toEqual({ ok: false, error: 'At most 100 --header flags' });

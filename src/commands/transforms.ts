@@ -9,6 +9,7 @@ import { loadTransformEngines, transformEngineChoices, inferTransformTypeFromFil
 import { requireAuth } from '../lib/requireAuth.js';
 import { formatOutput } from '../lib/output.js';
 import { readJsonArg, readTextArg } from '../lib/parseJson.js';
+import { TRANSFORM_HEADERS, TRANSFORM_TEST_MAX_HEADERS, HEADER_AWARE_TRANSFORM_TYPES } from '../lib/transformHeaders.js';
 
 function isPromptCancelled(error: unknown): boolean {
   return error instanceof ExitPromptError ||
@@ -135,17 +136,19 @@ export function parseTransformHeaderFlags(values: string[] | undefined): { ok: t
     const colon = raw.indexOf(':');
     const name = colon > 0 ? raw.slice(0, colon).trim() : '';
     if (!name || !HEADER_NAME.test(name)) {
-      return { ok: false, error: `--header "${raw}" must be "Name: Value", e.g. "X-GitHub-Event: push"` };
+      // Only what looks like the name is echoed: the value can be a signature (stripe-signature).
+      const shown = raw.split(/[:=]/)[0].trim().slice(0, 40);
+      return { ok: false, error: `--header ${shown ? `"${shown}" ` : ''}must be "Name: Value", e.g. "X-GitHub-Event: push"` };
     }
     headers[name.toLowerCase()] = raw.slice(colon + 1).trim();
   }
-  if (Object.keys(headers).length > api.TRANSFORM_TEST_MAX_HEADERS) {
-    return { ok: false, error: `At most ${api.TRANSFORM_TEST_MAX_HEADERS} --header flags` };
+  if (Object.keys(headers).length > TRANSFORM_TEST_MAX_HEADERS) {
+    return { ok: false, error: `At most ${TRANSFORM_TEST_MAX_HEADERS} --header flags` };
   }
   return { ok: true, headers };
 }
 
-const TRANSFORM_HEADER_LIST = api.TRANSFORM_HEADERS.join(', ');
+const TRANSFORM_HEADER_LIST = TRANSFORM_HEADERS.join(', ');
 
 /** Why a test could not run (HTTP errors) or what the transform reported (success false). */
 function transformTestErrorMessage(res: { error?: string; code?: string; retryAfter?: number }): string {
@@ -153,7 +156,7 @@ function transformTestErrorMessage(res: { error?: string; code?: string; retryAf
   if (unavailable) return unavailable;
   switch (res.code) {
     case 'INVALID_HEADERS':
-      return `${res.error ?? 'Invalid headers'} (at most ${api.TRANSFORM_TEST_MAX_HEADERS}).`;
+      return `${res.error ?? 'Invalid headers'} (at most ${TRANSFORM_TEST_MAX_HEADERS}).`;
     case 'RATE_LIMITED':
       return res.retryAfter !== undefined
         ? `Too many transform tests (60 a minute per organization). Try again in ${res.retryAfter}s.`
@@ -249,7 +252,7 @@ export async function transformsTestCommand(
   if (data.droppedHeaders && data.droppedHeaders.length > 0) {
     logger.warn(`Not passed to the transform: ${data.droppedHeaders.join(', ')}. A delivery's transform sees only ${TRANSFORM_HEADER_LIST}.`);
   }
-  if (headerCount > 0 && !api.HEADER_AWARE_TRANSFORM_TYPES.includes(transformType)) {
+  if (headerCount > 0 && !HEADER_AWARE_TRANSFORM_TYPES.includes(transformType)) {
     logger.dim(`A ${transformType} transform reads the payload only, so the headers make no difference to it.`);
   }
   if (!data.success) return;

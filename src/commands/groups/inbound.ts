@@ -1,6 +1,7 @@
 import { Option } from 'commander';
 import type { Command } from 'commander';
-import { DELIVERY_STATUSES, CONNECTION_PROVIDERS, RECOVERY_ITEM_STATUSES, TRANSFORM_HEADERS, TRANSFORM_TEST_MAX_HEADERS } from '../../lib/api.js';
+import { DELIVERY_STATUSES, CONNECTION_PROVIDERS, RECOVERY_ITEM_STATUSES } from '../../lib/api.js';
+import { TRANSFORM_HEADERS, TRANSFORM_TEST_MAX_HEADERS } from '../../lib/transformHeaders.js';
 import { BATCHING_NOTE } from '../../lib/destinationConfig.js';
 import {
   sourcesListCommand,

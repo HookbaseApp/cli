@@ -198,16 +198,31 @@ hookbase inbound sources connection disconnect pay   # Remove the webhook and th
 ```bash
 hookbase inbound transforms list              # List payload transforms (JSONata, JS/TS, Liquid, XSLT, JMESPath, JSON Logic, jq)
 hookbase inbound transforms create            # Create a transform (Transforms plan)
+hookbase inbound transforms test <id> --payload @event.json -H "X-GitHub-Event: push"
+                                              # Run a saved transform (or --code/--file) on a sample; nothing is saved
 
 hookbase inbound schemas list                 # List JSON Schema validators
 hookbase inbound schemas validate <id> --payload '{"a":1}'
 
-hookbase inbound filters list                 # List reusable event filters
+hookbase inbound filters list                 # List reusable event filters, with their status
+hookbase inbound filters create -n "Paid" --condition data.object.status:equals:paid
+hookbase inbound filters update <id> --inactive  # Turn a filter off (--active turns it back on)
 
 hookbase inbound channels list                # List notification channels (Slack, email, webhook)
 hookbase inbound channels test <id>           # Send a test notification
 hookbase inbound channels link <id>           # Link a channel to a route
 ```
+
+- Filter conditions read the payload only. A `headers.x` field reads a payload field named
+  `headers`, not a request header.
+- While a filter is off, routes that use it by filter id forward every event that passes their
+  schema. Routes with inline conditions are unaffected. `filters update --active` checks the saved
+  conditions again before turning the filter on.
+- `transforms test -H "Name: Value"` (repeatable, up to 100) passes request headers to the
+  transform. Only `content-type`, `user-agent`, `x-github-event`, `x-gitlab-event`,
+  `stripe-signature` and `x-hookbase-hop` reach it, as at delivery, and the output lists any others
+  it dropped. JavaScript, TypeScript and Liquid read them as `headers`, and jq and JSONata as
+  `$headers`. JMESPath, JSON Logic and XSLT see the payload only.
 
 ### Events & Deliveries
 ```bash
